@@ -235,8 +235,16 @@ class TuyaHeatpumpSensor(SensorEntity):
         names = self._config.get("formula_inputs")
         if not names:
             # Pull identifiers straight out of the expression.
-            names = [n for n in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", formula)
-                     if n not in ("abs", "min", "max", "round", "float", "int")]
+            # Quoted strings (enum keys) and keywords are not sensor codes.
+            scanned = re.sub(r"'[^']*'|\"[^\"]*\"", " ", formula)
+            names = [n for n in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", scanned)
+                     if n not in ("abs", "min", "max", "round", "float", "int",
+                                  "and", "or", "not", "if", "else", "None",
+                                  "True", "False", "is", "in")]
+        # Optional fallbacks for inputs missing from the poll data
+        # (report-on-change DPs drop out of the cloud shadow when stale).
+        # An explicit None means "absent" and the formula can test for it.
+        defaults = self._config.get("formula_defaults", {})
         namespace = {}
         for name in names:
             if name == DEFROST_FORMULA_INPUT:
@@ -244,8 +252,15 @@ class TuyaHeatpumpSensor(SensorEntity):
                 value = None if state is None else int(state)
             else:
                 value = self.coordinator.converted_value(name)
+                if value is None:
+                    # Enum DPs (e.g. operation mode) are strings.
+                    raw = ((self.coordinator.data or {}).get(name) or {}).get("value")
+                    if isinstance(raw, str):
+                        value = raw
             if value is None:
-                return None
+                if name not in defaults:
+                    return None
+                value = defaults[name]
             namespace[name] = value
         try:
             result = eval(
@@ -302,6 +317,8 @@ class TuyaHeatpumpSensor(SensorEntity):
 
         if "formula" in self._config:
             attrs["formula"] = self._config["formula"]
+        if "formula_defaults" in self._config:
+            attrs["formula_defaults"] = dict(self._config["formula_defaults"])
 
         if "field_index" in self._config or "byte_offset" in self._config:
             raw_source = _resolve_raw_source(self.coordinator, self._config)
