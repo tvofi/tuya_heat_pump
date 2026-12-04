@@ -581,19 +581,10 @@ class _PersistTokenListener:
             )
             new_data = {**entry.data, CONF_SHARING_TOKEN_INFO: merged}
             # Bu sadece token persist'i — kullanıcı ayarı değişmedi,
-            # entegrasyonun reload olmasına gerek yok. __init__.py'deki
-            # add_update_listener'ın bunu tetiklememesi için bayrağı
-            # önceden set ediyoruz (bkz. coordinator.skip_next_reload).
-            # The update listener reads the coordinator currently registered in
-            # hass.data; after a reload that is a NEW object, so flag that one
-            # (the captured one may be stale).
-            current = hass.data.get(DOMAIN, {}).get(entry_id) or coordinator
-            current.skip_next_reload = True
-            # Veri gerçekten değişmediyse HA güncelleme dinleyicisini HİÇ
-            # çağırmaz; bayrak takılı kalıp bir sonraki GERÇEK ayar
-            # değişikliğinin yutulmasına yol açardı.
-            if not hass.config_entries.async_update_entry(entry, data=new_data):
-                current.skip_next_reload = False
+            # entegrasyonun reload olmasına gerek yok: CONF_SHARING_TOKEN_INFO
+            # config_fingerprint.CACHE_ONLY_KEYS içinde, update listener
+            # bu yazmayı reload tetikleyici saymıyor.
+            hass.config_entries.async_update_entry(entry, data=new_data)
 
         class _Impl(SharingTokenListener):
             def update_token(self, token_info: dict) -> None:

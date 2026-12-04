@@ -53,6 +53,7 @@ from .const import (
     CONF_CACHED_DEVICE_NAME,
 )
 import tinytuya
+from .config_fingerprint import CACHE_ONLY_KEYS, config_fingerprint
 from .model_loader import load_model_mapping, async_load_model_mapping
 from .raw_codec import encode_raw_field
 from .conversion import Conversion
@@ -134,11 +135,11 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
         # entry.data'ya sadece token/cache yazmak için async_update_entry
         # çağrıldığında (örn. sharing_mqtt.py'nin token yenilemesi ~2
         # saatte bir), __init__.py'deki add_update_listener bunu gerçek
-        # bir kullanıcı ayar değişikliği sanıp async_reload tetikliyordu
-        # — bu da MQTT'nin (ve tüm entegrasyonun) gereksiz yere anlık
-        # kopup yeniden kurulmasına sebep oluyordu. Bu bayrak True iken
-        # __init__.py'deki listener reload'u bir kereliğine atlar.
-        self.skip_next_reload = False
+        # bir kullanıcı ayar değişikliği sanıp async_reload tetikliyordu.
+        # Artık listener entry'yi, cache-only anahtarlar HARİÇ, bu
+        # coordinator'ın kurulduğu andaki ayarların parmak izi ile
+        # karşılaştırıyor (bkz. config_fingerprint.py).
+        self.applied_config = config_fingerprint(config_entry)
         # Raw DP → code cache. Filled from live properties in cloud mode
         # (every raw-type DP is registered by dp_id). Also populated from
         # any `raw_source` fields in the model mapping for local mode.
@@ -364,17 +365,19 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
             )
             return
 
-        # Bu bir KULLANICI AYARI değişikliği değil (yalnızca cache) —
-        # __init__.py'deki update listener'ın reload tetiklememesi için
-        # bayrağı önceden set ediyoruz. async_update_entry veri gerçekten
-        # değişmediyse False dönüp listener'ı HİÇ tetiklemiyor; o durumda
-        # bayrağı geri almazsak takılı kalır ve bir sonraki GERÇEK ayar
-        # değişikliği sessizce yutulur.
-        self.skip_next_reload = True
-        if not self.hass.config_entries.async_update_entry(
+        # Cache-only anahtarlar config_fingerprint'e dahil değil, yani
+        # __init__.py'deki update listener bu yazma için reload etmez.
+        # Listede olmayan bir anahtar her başlangıçta bir kez fazladan
+        # reload'a yol açardı.
+        unknown = set(fields) - CACHE_ONLY_KEYS
+        if unknown:
+            _LOGGER.warning(
+                "Persisting non-cache keys %s: add them to CACHE_ONLY_KEYS",
+                sorted(unknown),
+            )
+        self.hass.config_entries.async_update_entry(
             entry, data={**entry.data, **fields}
-        ):
-            self.skip_next_reload = False
+        )
 
     def _pending_raw_dp_ids(self) -> list[int]:
         """Model'de tanımlı raw dp_id'lerden, henüz self.data içinde
@@ -1059,9 +1062,9 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
             # Bir sonraki setup retry'ı (veya HA restart'ı) bu token'ı
             # network'e gitmeden reuse edebilsin diye entry.data'ya
             # yazıyoruz (bkz. issue #77, __init__'teki cache okuma).
-            # skip_next_reload: bu sadece token persist'i, kullanıcı
+            # Bu sadece token persist'i (cache-only anahtarlar), kullanıcı
             # ayarı değişmedi — entegrasyonun reload olmasına gerek yok
-            # (bkz. sharing_mqtt.py'deki aynı desen).
+            # (bkz. config_fingerprint.py).
             self._persist_entry_data(**{
                 CONF_CACHED_ACCESS_TOKEN: self.access_token,
                 CONF_CACHED_TOKEN_EXPIRES_AT: self._token_expires_at,

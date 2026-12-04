@@ -6,6 +6,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 
+from .config_fingerprint import config_fingerprint
 from .const import DOMAIN, PLATFORMS
 from .coordinator import TuyaScaleDataUpdateCoordinator
 from .model_loader import clear_model_cache
@@ -93,6 +94,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     entry.async_on_unload(entry.add_update_listener(async_update_options))
+    # A settings change saved during setup, before the listener existed,
+    # would otherwise only apply on the next restart.
+    if config_fingerprint(entry) != coordinator.applied_config:
+        hass.async_create_task(hass.config_entries.async_reload(entry.entry_id))
 
     return True
 
@@ -103,18 +108,31 @@ async def async_update_options(hass: HomeAssistant, entry: ConfigEntry) -> None:
     tetikleniyor (HA'nın add_update_listener davranışı ikisini de
     kapsıyor). sharing_mqtt.py token'ı persist ederken (~2 saatte bir,
     otomatik yenileme) entry.data'yı güncelliyor — bu bir kullanıcı
-    ayar değişikliği DEĞİL, o yüzden reload gerektirmiyor. Coordinator
-    bu durumda skip_next_reload'u önceden True yapıyor.
+    ayar değişikliği DEĞİL, o yüzden reload gerektirmiyor: the listener
+    compares the entry against coordinator.applied_config, which leaves
+    the cache-only keys out (config_fingerprint.py).
     """
     coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
-    if coordinator is not None and coordinator.skip_next_reload:
-        coordinator.skip_next_reload = False
-        _LOGGER.debug(
-            "entry.data güncellendi ama skip_next_reload aktifti "
-            "(token-only yazım) — reload atlanıyor."
-        )
+    if coordinator is None:
+        # Not loaded (mid-unload, or removed): the next setup reads the
+        # current settings anyway.
         return
-    await hass.config_entries.async_reload(entry.entry_id)
+    fingerprint = config_fingerprint(entry)
+    if fingerprint == coordinator.applied_config:
+        _LOGGER.debug("Only cache keys changed in the config entry — no reload.")
+        return
+    # Mark this change as handled before reloading: one save can update
+    # data and options separately and queue this listener twice.
+    previous = coordinator.applied_config
+    coordinator.applied_config = fingerprint
+    try:
+        reloaded = await hass.config_entries.async_reload(entry.entry_id)
+    except Exception:
+        # Not applied: let the next save retry.
+        coordinator.applied_config = previous
+        raise
+    if reloaded is False:  # unload failed without raising
+        coordinator.applied_config = previous
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
