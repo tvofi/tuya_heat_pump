@@ -161,3 +161,16 @@ DEFAULT_CLIMATE_MAX_TEMP = 30
 # set it replaces the model's defrost heuristic (defrost.py) for the
 # Defrost binary sensor and for every formula that reads DEFROST.
 CONF_DEFROST_ENTITY = "defrost_entity"
+
+# MQTT (cloud + tuya_sharing): while MQTT is connected the regular poll is
+# replaced by this sparse safety poll (minutes); never shorter than the
+# user's own interval.
+MQTT_SAFETY_POLL_MINUTES = 360
+# Options: the device counts as OFFLINE after this many silent minutes
+# (0 = automatic, see online_tracker.py).
+CONF_OFFLINE_TIMEOUT = "offline_timeout_minutes"
+# Tuya message-quota protection: a device that streams a message about every
+# second is taken off MQTT (entry.data flag) unless the user allows it
+# (options flag).
+CONF_MQTT_ALLOW_CHATTY = "mqtt_allow_chatty"
+CONF_MQTT_DISABLED_CHATTY = "mqtt_disabled_chatty"

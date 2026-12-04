@@ -51,7 +51,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             await coordinator.get_device_model()
             _LOGGER.debug("get_device_model tamamlandı (%.1fsn)", _elapsed())
 
-            await coordinator.async_config_entry_first_refresh()
+            try:
+                await coordinator.async_config_entry_first_refresh()
+            except ConfigEntryNotReady:
+                if not getattr(coordinator, "quota_exhausted", False):
+                    raise
+                # Tuya IoT Core quota used up: load the entry (entities
+                # unavailable) instead of retrying setup forever.
+                _LOGGER.warning(
+                    "Tuya cloud quota is exhausted for %s. Loading the device "
+                    "without data until the Tuya quota is renewed.", coordinator.device_id,
+                )
+                if coordinator.data is None:
+                    coordinator.data = {}
             _LOGGER.debug("İlk refresh tamamlandı (%.1fsn)", _elapsed())
 
             # Live register discovery: now that we know both the device's

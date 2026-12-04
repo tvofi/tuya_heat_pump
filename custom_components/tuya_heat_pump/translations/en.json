@@ -72,7 +72,9 @@
             "invalid_auth": "Invalid authentication",
             "unknown": "Unexpected error",
             "qr_not_confirmed": "QR code not scanned/confirmed yet in the app — try again, or scan it now if you haven't",
-            "qr_request_failed": "Could not request a QR code from Tuya. Check your User Code and try again."
+            "qr_request_failed": "Could not request a QR code from Tuya. Check your User Code and try again.",
+            "invalid_temp_range": "The minimum temperature must be lower than the maximum.",
+            "same_mode_values": "Heat and cool must use two different values."
         },
         "abort": {
             "already_configured": "⚠️ This device is already configured! Please check Settings > Devices & Services."
@@ -102,10 +104,13 @@
             "cloud_options": {
                 "data": {
                     "scan_interval": "Sensor Refresh Interval (minutes)",
-                    "auto_discovery": "Auto-discover unmapped data points (expose every register the device reports)"
+                    "auto_discovery": "Auto-discover unmapped data points (expose every register the device reports)",
+                    "offline_timeout_minutes": "Mark device offline after (minutes, 0 = automatic)",
+                    "mqtt_allow_chatty": "Allow MQTT even for devices that send a message every second"
                 },
                 "data_description": {
-                    "auto_discovery": "When on, every data point the device reports that the model file does not cover is exposed as an extra entity (sensor, switch, number or select, based on the Tuya schema). Discovered entities carry a 'discovered' attribute; writable ones are shown under Configuration. Turn off to keep only the curated model entities."
+                    "auto_discovery": "When on, every data point the device reports that the model file does not cover is exposed as an extra entity (sensor, switch, number or select, based on the Tuya schema). Discovered entities carry a 'discovered' attribute; writable ones are shown under Configuration. Turn off to keep only the curated model entities.",
+                    "mqtt_allow_chatty": "Off (recommended): devices that send a measurement about every second (such as heat pumps) are not kept on MQTT, because every message counts against the Tuya IoT Core message quota and a single device can use it up in a few days. They use regular polling instead. Turn on only if you know your quota allows it."
                 },
                 "description": "Configure sensor refresh interval\n\nLower values = faster updates but more API calls",
                 "title": "Cloud Device Settings"
@@ -146,6 +151,10 @@
                 "description": "You picked a mode-select field above. Confirm which of its own values means Heat and which means Cool — a suggestion is pre-filled where a value obviously matches, but double-check it against your device.",
                 "title": "Climate Card: Heat/Cool Values"
             }
+        },
+        "error": {
+            "invalid_temp_range": "The minimum temperature must be lower than the maximum.",
+            "same_mode_values": "Heat and cool must use two different values."
         }
     },
     "entity": {

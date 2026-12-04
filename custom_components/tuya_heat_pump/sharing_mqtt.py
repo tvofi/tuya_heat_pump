@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -38,8 +39,9 @@ from homeassistant.core import HomeAssistant
 from .const import DOMAIN, TUYA_SHARING_CLIENT_ID, TUYA_SHARING_SCHEMA
 
 _LOGGER = logging.getLogger(__name__)
-# Minimum seconds between reconnect attempts, by consecutive failures.
-_RECONNECT_BACKOFF = (60, 120, 300, 600)
+
+# tuya_sharing MQTT protocol number of a device status report.
+PROTOCOL_DEVICE_REPORT = 4
 
 
 def _unwrap_login_result(result: Any) -> tuple[bool, dict | None]:
@@ -157,18 +159,24 @@ class SharingMQTT:
     (CONF_SHARING_TOKEN_INFO) — bu sınıf QR akışıyla ilgilenmez, sadece
     zaten onaylanmış bir girişi kullanır."""
 
+    # Class-level default so objects built without __init__ (tests) behave.
+    _stopped = False
+
     def __init__(self, hass: HomeAssistant, coordinator) -> None:
         self._hass = hass
         self._coordinator = coordinator
         self._manager = None
-        # Set by async_stop; async_start checks it after each executor step
-        # (cancelling the start task cannot stop a running executor job).
-        self._stopped = False
         self._sufficient = False
         self._connected = False
-        self._reconnect_failures = 0
-        self._last_reconnect_try = 0.0
+        self._reconnect_attempted = False
         self._health_check_task: asyncio.Task | None = None
+        self._started_at = 0.0
+        self._last_connect_refresh = 0.0
+        # Set by async_stop(). async_start() runs as a background task and
+        # takes several seconds; if the entry is reloaded/unloaded meanwhile,
+        # the stop used to find no mq yet and do nothing, so the new mq kept
+        # running unmanaged (a leaked second connection = double messages).
+        self._stopped = False
 
     @property
     def connected(self) -> bool:
@@ -224,7 +232,6 @@ class SharingMQTT:
         ir.async_delete_issue(self._hass, DOMAIN, ISSUE_ID_TOKEN_INVALID)
 
         try:
-            listener = _PushDeviceListener(self)
             token_listener = _PersistTokenListener(self._hass, self._coordinator)
 
             def _build_manager():
@@ -238,12 +245,11 @@ class SharingMQTT:
                 )
 
             self._manager = await self._hass.async_add_executor_job(_build_manager)
-            if await self._abort_if_stopped():
+            if self._stopped:
                 return False
-            self._manager.add_device_listener(listener)
 
             await self._hass.async_add_executor_job(self._manager.update_device_cache)
-            if await self._abort_if_stopped():
+            if self._stopped:
                 return False
 
             device = self._manager.device_map.get(self._coordinator.device_id)
@@ -266,8 +272,13 @@ class SharingMQTT:
                     pass
 
             await self._hass.async_add_executor_job(self._manager.refresh_mq)
+            if self._stopped:
+                await self._stop_mq()
+                return False
+            self._register_raw_listener()
             await asyncio.sleep(3)
-            if await self._abort_if_stopped():
+            if self._stopped:
+                await self._stop_mq()
                 return False
 
             # Yeterlilik kontrolünü BURAYA (refresh_mq + bekleme sonrasına)
@@ -279,13 +290,15 @@ class SharingMQTT:
             # tekrar çekiyoruz, ihtimal dahilinde daha guncel bir
             # snapshot icin.
             device = self._manager.device_map.get(self._coordinator.device_id) or device
-            self._sufficient = _device_covers_codes(
-                device, _collect_required_codes(self._coordinator.model_mapping)
-            )
+            # Ham dinleyici dpId'yi model dp_mapping ile kodladığı için
+            # standart talimat setine (device.function/status_range)
+            # bakmaya gerek yok: model dp_mapping doluysa push yeterli
+            # sayılır ve sık poll yerine seyrek güvenlik poll'u kullanılır.
+            self._sufficient = bool(getattr(self._coordinator, "dp_mapping", None))
             _LOGGER.info(
                 "MQTT: cihaz %s için DP kapsama durumu: %s",
                 self._coordinator.device_id,
-                "yeterli (poll duraklatılacak)" if self._sufficient else "yetersiz (poll devam edecek, push sadece tetikleyici)",
+                "yeterli (sık poll kapatılacak, seyrek güvenlik poll'u)" if self._sufficient else "yetersiz (dp_mapping boş, poll devam edecek)",
             )
 
             mq = getattr(self._manager, "mq", None)
@@ -295,6 +308,7 @@ class SharingMQTT:
                 return False
 
             self._connected = True
+            self._started_at = time.monotonic()
             self._health_check_task = self._hass.loop.create_task(self._health_check_loop())
             return True
 
@@ -302,19 +316,44 @@ class SharingMQTT:
             _LOGGER.warning("MQTT başlatılamadı (%s). Periyodik poll ile devam.", err)
             return False
 
+    @staticmethod
+    def _client_is_connected(mq) -> bool:
+        client = getattr(mq, "client", None) if mq else None
+        return bool(client and getattr(client, "is_connected", lambda: False)())
+
     async def _health_check_loop(self) -> None:
-        """Hafif, seyrek bir bağlantı kontrolü — agresif değil (bugün
-        local modda öğrendiğimiz dersle tutarlı: sık kontrol gereksiz
-        yük). Kopma tespit edilirse BİR KEZ yeniden bağlanmayı dener,
-        olmazsa pes edip coordinator'a "MQTT yok" der."""
+        """Hafif bir bağlantı kontrolü (yalnızca yerel bir bayrak okur,
+        ağ trafiği yaratmaz) — 60 sn'de bir.
+
+        - Bağlantı koptuysa: sık poll'u hemen geri açar (coordinator).
+        - Yeniden bağlanmayı GERİ ÇEKİLMELİ aralıklarla (1, 2, 5, sonra
+          her 10 dk) SÜRESİZ dener — eskiden tek deneme yapıp pes
+          ediyordu ve HA restart'a kadar MQTT bir daha hiç dönmüyordu.
+        - Bağlantı (SDK'nın kendi otomatik yeniden bağlanmasıyla)
+          kendiliğinden geri gelirse bunu fark edip güvenlik poll'una
+          döner ve kopukluk sırasında kaçan değişiklikler için bir
+          kerelik refresh yapar.
+        """
+        backoff = (60, 120, 300, 600)
+        failures = 0
+        next_retry_at = 0.0
+        loop = asyncio.get_running_loop()
         while True:
-            await asyncio.sleep(300)  # 5 dakikada bir kontrol
+            await asyncio.sleep(60)
+            if self._stopped:
+                return
             mq = getattr(self._manager, "mq", None)
-            client = getattr(mq, "client", None) if mq else None
-            is_connected = bool(client and getattr(client, "is_connected", lambda: False)())
+            is_connected = self._client_is_connected(mq)
 
             if is_connected:
-                self._reconnect_failures = 0
+                failures = 0
+                if not self._connected:
+                    self._connected = True
+                    _LOGGER.info("MQTT: bağlantı geri geldi.")
+                    if self._sufficient:
+                        self._coordinator._mqtt_set_active(True)
+                    # Kopukluk sırasında kaçan değişiklikler için bir kez tazele.
+                    self._hass.async_create_task(self._coordinator.async_request_refresh())
                 continue
 
             if self._connected:
@@ -322,47 +361,44 @@ class SharingMQTT:
                 self._connected = False
                 if self._sufficient:
                     self._coordinator._mqtt_set_active(False)
+                next_retry_at = 0.0
 
-            # Retry with backoff until it comes back (upstream: a single
-            # attempt left MQTT dead until the integration was reloaded).
-            delay = _RECONNECT_BACKOFF[min(self._reconnect_failures, len(_RECONNECT_BACKOFF) - 1)]
-            if self._reconnect_failures and (
-                self._hass.loop.time() - self._last_reconnect_try < delay
-            ):
+            now = loop.time()
+            if now < next_retry_at:
                 continue
-            self._last_reconnect_try = self._hass.loop.time()
-            _LOGGER.info("MQTT: reconnecting (attempt %d)...", self._reconnect_failures + 1)
+
+            _LOGGER.info("MQTT: yeniden bağlanma deneniyor (deneme %d)...", failures + 1)
             try:
                 await self._hass.async_add_executor_job(self._manager.refresh_mq)
-                await asyncio.sleep(3)
                 if self._stopped:
+                    await self._stop_mq()
                     return
-                mq = getattr(self._manager, "mq", None)
-                client = getattr(mq, "client", None) if mq else None
-                if client and getattr(client, "is_connected", lambda: False)():
+                self._register_raw_listener()
+                await asyncio.sleep(5)
+                if self._client_is_connected(getattr(self._manager, "mq", None)):
+                    failures = 0
                     self._connected = True
-                    self._reconnect_failures = 0
                     if self._sufficient:
                         self._coordinator._mqtt_set_active(True)
-                    _LOGGER.info("MQTT: reconnected.")
-                else:
-                    self._reconnect_failures += 1
+                    self._hass.async_create_task(self._coordinator.async_request_refresh())
+                    _LOGGER.info("MQTT: yeniden bağlanma başarılı.")
+                    continue
             except Exception as err:
-                self._reconnect_failures += 1
-                _LOGGER.warning("MQTT: reconnect attempt failed (%s).", err)
-
-    async def _abort_if_stopped(self) -> bool:
-        """After an executor step of async_start: if async_stop ran in the
-        meantime, stop whatever the step brought up and give up."""
-        if not self._stopped:
-            return False
-        await self.async_stop()
-        return True
+                _LOGGER.warning("MQTT: yeniden bağlanma denemesi başarısız (%s).", err)
+            failures += 1
+            next_retry_at = loop.time() + backoff[min(failures - 1, len(backoff) - 1)]
 
     async def async_stop(self) -> None:
+        """Stops MQTT for good (idempotent). Also safe while async_start() is
+        still running: it checks _stopped and stops whatever it created."""
         self._stopped = True
+        self._connected = False
         if self._health_check_task:
             self._health_check_task.cancel()
+        self._coordinator._mqtt_cancel_safety_poll()
+        await self._stop_mq()
+
+    async def _stop_mq(self) -> None:
         mq = getattr(self._manager, "mq", None) if self._manager else None
         stop = getattr(mq, "stop", None) if mq else None
         if callable(stop):
@@ -371,53 +407,123 @@ class SharingMQTT:
             except Exception:
                 pass
 
-    def _on_push(self, device, updated_status_properties: list[str]) -> None:
-        """tuya_sharing'in ARKA PLAN THREAD'İNDEN çağrılıyor — HA event
-        loop'una güvenli geçiş şart (call_soon_threadsafe /
-        run_coroutine_threadsafe kullanmadan coordinator'a dokunmak
-        thread-safety ihlali olur)."""
-        if self._stopped:
-            return  # coordinator unloaded; a late start may still deliver
-        if device.id != self._coordinator.device_id:
-            return  # Manager tum hesabi dinliyor, bizi ilgilendirmeyen cihaz
+    def _register_raw_listener(self) -> None:
+        """manager.mq.add_message_listener() ile ham dinleyiciyi kaydeder.
+        refresh_mq() HER çağrıldığında manager.mq'yu baştan kurduğu için
+        (eski mq.stop() edilip atılıyor), bu her refresh_mq() çağrısından
+        SONRA tekrar çağrılmalı — yoksa reconnect sonrası dinleyici
+        sessizce düşer."""
+        mq = getattr(self._manager, "mq", None)
+        if mq is not None:
+            mq.add_message_listener(self._on_raw_message)
+            self._hook_on_connect(mq)
 
-        if self._sufficient:
-            new_data = {
-                code: {"value": device.status[code]}
-                for code in updated_status_properties
-                if code in device.status
-            }
+    def _hook_on_connect(self, mq) -> None:
+        """paho istemcisinin on_connect geri çağrısına (zincirleyerek) bağlanır:
+        SDK bağlantıyı KENDİ KENDİNE (60 sn'lik sağlık kontrolümüzün göremeyeceği
+        kadar kısa sürede) yeniden kurarsa, aradaki değişiklikler kaçmış
+        olabilir; her yeniden bağlanmada bir kerelik tazeleme yaparız.
+        Başarısız olursa sessizce atlanır, sağlık kontrolü yine çalışır."""
+        client = getattr(mq, "client", None)
+        if client is None or getattr(client, "_th_on_connect_hooked", False):
+            return
+        try:
+            original = getattr(client, "on_connect", None)
+            loop = self._hass.loop
+
+            def _wrapped(*args, **kwargs):
+                try:
+                    if callable(original):
+                        return original(*args, **kwargs)
+                finally:
+                    loop.call_soon_threadsafe(self._on_stream_connected)
+
+            client.on_connect = _wrapped
+            client._th_on_connect_hooked = True
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("MQTT on_connect kancası kurulamadı: %s", err)
+
+    def _on_stream_connected(self) -> None:
+        now = time.monotonic()
+        # Başlangıç sorgusu zaten yeni yapıldı; çok sık tekrarı da engelle.
+        if now - self._started_at < 30 or now - self._last_connect_refresh < 60:
+            return
+        self._last_connect_refresh = now
+        _LOGGER.info("MQTT: akış yeniden bağlandı — kaçan değişiklikler için bir kez tazeleniyor.")
+        self._hass.async_create_task(self._coordinator.async_request_refresh())
+
+    def _on_raw_message(self, msg: dict) -> None:
+        """manager.mq'ya ham dinleyici olarak eklenen fonksiyon (bkz.
+        modül docstring'indeki "ham mesaj dinleyicisi" notu, issue #111)
+        — tuya_sharing'in arka plan MQTT thread'inden çağrılıyor, HA
+        event loop'una güvenli geçiş şart (call_soon_threadsafe /
+        run_coroutine_threadsafe kullanmadan coordinator'a dokunmak
+        thread-safety ihlali olur).
+
+        SDK'nın kendi filtrelemesini (local_strategy dpId kontrolü)
+        BYPASS ediyoruz — bu yüzden gelen item iki şekilden birinde
+        olabilir (bkz. tuya_sharing/manager.py _on_device_report):
+          - support_local=True cihaz: {"dpId": int, "value": ...} —
+            dpId'yi coordinator.dp_mapping üzerinden code'a çözüyoruz
+            (model dosyasının kendi eşlemesi, local moddakiyle AYNI
+            kaynak — bulut thing model'ine hiç ihtiyaç yok).
+          - support_local=False cihaz: {"code": str, "value": ...} —
+            zaten sunucu tarafında çözülmüş, dpId hiç yok.
+        İçerik HER ZAMAN koşulsuz uygulanır — "yeterli/yetersiz" ayrımı
+        sadece periyodik poll'u duraklat/devam kararında kullanılıyor,
+        push'un içeriğine güvenip güvenmeme kararında DEĞİL."""
+        try:
+            if self._stopped:
+                return
+            if msg.get("protocol") != PROTOCOL_DEVICE_REPORT:
+                return
+            data = msg.get("data", {}) or {}
+            if data.get("devId") != self._coordinator.device_id:
+                return
+
+            # Bu cihazdan GELEN HER mesaj (tanınmayan DP'ler dahil) "cihaz
+            # yaşıyor" kanıtıdır: son görülme zamanını güncelle.
+            status_items = data.get("status", []) or []
+            stamps = [
+                it.get("t") for it in status_items
+                if isinstance(it, dict) and isinstance(it.get("t"), (int, float))
+            ]
+            self._hass.loop.call_soon_threadsafe(
+                self._coordinator._mqtt_note_message,
+                max(stamps) if stamps else None,
+                len(status_items) or 1,
+            )
+
+
+            dp_mapping = getattr(self._coordinator, "dp_mapping", None) or {}
+            new_data: dict[str, Any] = {}
+            for item in data.get("status", []) or []:
+                if "value" not in item:
+                    continue
+                code = item.get("code")
+                if code is None:
+                    dp_id = item.get("dpId")
+                    if dp_id is None:
+                        continue
+                    code = dp_mapping.get(dp_id)
+                    if code is None:
+                        continue
+                new_data[code] = {"value": item["value"]}
+
             if new_data:
                 self._hass.loop.call_soon_threadsafe(
                     self._coordinator._mqtt_apply_push, new_data
                 )
-        else:
-            asyncio.run_coroutine_threadsafe(
-                self._coordinator._mqtt_trigger_refresh(), self._hass.loop
-            )
-
-
-class _PushDeviceListener:
-    """tuya_sharing.SharingDeviceListener'ı burada import etmek yerine
-    (modül yükleme sırasına bağımlılık oluşmasın diye) async_start()
-    içinde dinamik import ediyoruz — bu sınıf onun somut halini
-    çalışma zamanında oluşturuyor."""
-
-    def __new__(cls, owner: "SharingMQTT"):
-        from tuya_sharing import SharingDeviceListener
-
-        class _Impl(SharingDeviceListener):
-            def update_device(self, device, updated_status_properties=None, dp_timestamps=None) -> None:
-                if updated_status_properties:
-                    owner._on_push(device, updated_status_properties)
-
-            def add_device(self, device) -> None:
-                pass
-
-            def remove_device(self, device_id: str) -> None:
-                pass
-
-        return _Impl()
+            if not self._sufficient:
+                # Yetersiz kapsamada push, İÇERİĞİNE bakılmaksızın ayrıca
+                # "bir şey değişti, tam bir sorgu tetikle" sinyali olarak
+                # da kullanılıyor — new_data boş olsa (örn. tamamen
+                # tanınmayan bir DP) bile.
+                asyncio.run_coroutine_threadsafe(
+                    self._coordinator._mqtt_trigger_refresh(), self._hass.loop
+                )
+        except Exception as err:
+            _LOGGER.debug("MQTT ham mesaj işlenirken hata: %s", err)
 
 
 class _PersistTokenListener:
