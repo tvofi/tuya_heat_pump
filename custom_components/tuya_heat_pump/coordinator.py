@@ -542,7 +542,7 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
     # LOCAL LISTENER
     # ============================================================================
 
-    _LOCK_ACQUIRE_TIMEOUT = 4
+    _LOCK_ACQUIRE_TIMEOUT = 10  # upstream #106: 4 s was too short under load
     # Local mode has no periodic HA poll (_listen_loop only sees DPs the
     # device pushes). A DP the device changes on its own without pushing
     # would stay stale indefinitely; _fallback_poll_loop refreshes on

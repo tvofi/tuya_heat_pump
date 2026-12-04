@@ -38,6 +38,8 @@ from homeassistant.core import HomeAssistant
 from .const import DOMAIN, TUYA_SHARING_CLIENT_ID, TUYA_SHARING_SCHEMA
 
 _LOGGER = logging.getLogger(__name__)
+# Minimum seconds between reconnect attempts, by consecutive failures.
+_RECONNECT_BACKOFF = (60, 120, 300, 600)
 
 
 def _unwrap_login_result(result: Any) -> tuple[bool, dict | None]:
@@ -164,7 +166,8 @@ class SharingMQTT:
         self._stopped = False
         self._sufficient = False
         self._connected = False
-        self._reconnect_attempted = False
+        self._reconnect_failures = 0
+        self._last_reconnect_try = 0.0
         self._health_check_task: asyncio.Task | None = None
 
     @property
@@ -311,7 +314,7 @@ class SharingMQTT:
             is_connected = bool(client and getattr(client, "is_connected", lambda: False)())
 
             if is_connected:
-                self._reconnect_attempted = False
+                self._reconnect_failures = 0
                 continue
 
             if self._connected:
@@ -320,21 +323,33 @@ class SharingMQTT:
                 if self._sufficient:
                     self._coordinator._mqtt_set_active(False)
 
-            if not self._reconnect_attempted:
-                self._reconnect_attempted = True
-                _LOGGER.info("MQTT: bir kez yeniden bağlanma deneniyor...")
-                try:
-                    await self._hass.async_add_executor_job(self._manager.refresh_mq)
-                    await asyncio.sleep(3)
-                    mq = getattr(self._manager, "mq", None)
-                    client = getattr(mq, "client", None) if mq else None
-                    if client:
-                        self._connected = True
-                        if self._sufficient:
-                            self._coordinator._mqtt_set_active(True)
-                        _LOGGER.info("MQTT: yeniden bağlanma başarılı.")
-                except Exception as err:
-                    _LOGGER.warning("MQTT: yeniden bağlanma denemesi başarısız (%s).", err)
+            # Retry with backoff until it comes back (upstream: a single
+            # attempt left MQTT dead until the integration was reloaded).
+            delay = _RECONNECT_BACKOFF[min(self._reconnect_failures, len(_RECONNECT_BACKOFF) - 1)]
+            if self._reconnect_failures and (
+                self._hass.loop.time() - self._last_reconnect_try < delay
+            ):
+                continue
+            self._last_reconnect_try = self._hass.loop.time()
+            _LOGGER.info("MQTT: reconnecting (attempt %d)...", self._reconnect_failures + 1)
+            try:
+                await self._hass.async_add_executor_job(self._manager.refresh_mq)
+                await asyncio.sleep(3)
+                if self._stopped:
+                    return
+                mq = getattr(self._manager, "mq", None)
+                client = getattr(mq, "client", None) if mq else None
+                if client and getattr(client, "is_connected", lambda: False)():
+                    self._connected = True
+                    self._reconnect_failures = 0
+                    if self._sufficient:
+                        self._coordinator._mqtt_set_active(True)
+                    _LOGGER.info("MQTT: reconnected.")
+                else:
+                    self._reconnect_failures += 1
+            except Exception as err:
+                self._reconnect_failures += 1
+                _LOGGER.warning("MQTT: reconnect attempt failed (%s).", err)
 
     async def _abort_if_stopped(self) -> bool:
         """After an executor step of async_start: if async_stop ran in the
