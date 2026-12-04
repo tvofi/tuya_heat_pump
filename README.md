@@ -154,6 +154,12 @@ Standalone scripts for onboarding new devices and debugging — run manually on 
 
 ---
 
+## Installer Parameters over Modbus
+
+The Tuya module only exposes about 25 data points; the installer menu of Midea M-Thermal based units (Kaisai, Airwell, Ferroli, Inventor, Kaysun, ...) is only reachable over the unit's Modbus port. Ready-made Home Assistant packages and a short guide are in [`docs/modbus`](docs/modbus/README.md). They run next to this integration and need no code from it.
+
+---
+
 ## Support My Work
 
 If you find this integration helpful, consider supporting the development:
