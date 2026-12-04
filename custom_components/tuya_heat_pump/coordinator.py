@@ -17,11 +17,13 @@ from homeassistant.helpers.update_coordinator import (
     UpdateFailed,
 )
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.device_registry import DeviceInfo
 from .const import (
     CONF_CACHED_MODEL_ID,
     CONF_CACHED_MODEL_DEVICE_ID,
+    CONF_CACHED_DEVICE_NAME,
     DOMAIN,
     DEFAULT_SCAN_INTERVAL,
     CONF_SCAN_INTERVAL,
@@ -49,8 +51,13 @@ from .const import (
     CONF_AUTO_DISCOVERY,
     DEFAULT_AUTO_DISCOVERY,
     CONF_DEFROST_ENTITY,
+    CONF_OFFLINE_TIMEOUT,
+    CONF_MQTT_ALLOW_CHATTY,
+    CONF_MQTT_DISABLED_CHATTY,
+    MQTT_SAFETY_POLL_MINUTES,
 )
 import tinytuya
+from .online_tracker import OnlineTracker
 from .model_loader import load_model_mapping, async_load_model_mapping
 from .raw_codec import encode_raw_field
 from .conversion import Conversion
@@ -124,6 +131,20 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
         self.device_name = DEFAULT_NAME
         self.is_online = True
         self._previous_online = True
+        # Cloud/MQTT/local "last seen" tracking and the online decision (see
+        # online_tracker.py). Tuya's own `online` flag is not trusted, and a
+        # quiet device is not offline just because nothing changed.
+        self.online = OnlineTracker(
+            override_minutes=config_entry.options.get(CONF_OFFLINE_TIMEOUT, 0),
+            poll_interval_s=scan_interval.total_seconds() if scan_interval else 180,
+        )
+        # Can the cloud API be reached? Not reaching it does not mean the
+        # device is offline (quota used up, internet outage, ...).
+        self.cloud_reachable = True
+        # The cloud answered with a quota error (Tuya IoT Core trial used up).
+        # Setup still goes ahead, so the user can switch to local mode.
+        self.quota_exhausted = False
+        self._online_timer_unsub = None
         self.model_id = None
         self.model_mapping = None
         self.dp_mapping = {}
@@ -157,6 +178,12 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
         # duraklatılan periyodik poll'un eski değerini saklamak için.
         self.sharing_mqtt = None
         self._pre_mqtt_update_interval = None
+        self._mqtt_safety_unsub = None
+        self._last_mqtt_trigger_refresh = 0.0
+        self._chatty_dropped = False
+        # Set by cancel_background_tasks: a background MQTT start that is
+        # still running stands down.
+        self._shutting_down = False
         # The configuration this coordinator was built from, minus the
         # cache-only keys (token cache, model cache, MQTT token). The
         # update listener in __init__.py reloads only when the entry's
@@ -542,7 +569,7 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
     # LOCAL LISTENER
     # ============================================================================
 
-    _LOCK_ACQUIRE_TIMEOUT = 4
+    _LOCK_ACQUIRE_TIMEOUT = 10  # upstream #106: 4 s was too short under load
     # Local mode has no periodic HA poll (_listen_loop only sees DPs the
     # device pushes). A DP the device changes on its own without pushing
     # would stay stale indefinitely; _fallback_poll_loop refreshes on
@@ -561,6 +588,19 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
             return self.local_device.status()
         finally:
             self._local_socket_lock.release()
+
+    @staticmethod
+    def _describe_local_failure(status) -> str:
+        """Short description of a status() result that carried no 'dps'."""
+        if not status:
+            return "empty response"
+        if isinstance(status, dict):
+            err = status.get("Err")
+            msg = status.get("Error")
+            if err or msg:
+                return f"Err {err}: {msg}"
+            return "keys: " + ", ".join(sorted(str(k) for k in status))[:120]
+        return type(status).__name__
 
     def _local_receive(self):
         """Locked wrapper around local_device.receive()."""
@@ -652,6 +692,8 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
         a brand-new coordinator while the failed attempt's tasks keep
         running, each holding its own socket to the device; over a long
         outage they pile up. Call on any setup failure and on unload."""
+        self._shutting_down = True
+        self._mqtt_cancel_safety_poll()
         for task in (
             self._start_listener_task,
             self._listener_task,
@@ -778,7 +820,11 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
             except Exception as err:
                 consecutive_errors += 1
                 backoff = min(5.0 * consecutive_errors, 30.0)
-                _LOGGER.warning(
+                # A single failure (e.g. a lock-acquire timeout on a busy
+                # device) usually recovers on the next retry: debug only for
+                # the first failure in a streak, warning from the second on.
+                log = _LOGGER.warning if consecutive_errors > 1 else _LOGGER.debug
+                log(
                     "Local instant-update listener hit an error (%s) — "
                     "retrying in %.0fs (consecutive failures: %d)",
                     err, backoff, consecutive_errors,
@@ -867,27 +913,48 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
         edemez."""
         if self.connection_type != "cloud" or not self.config_entry.data.get(CONF_USER_CODE):
             return
+        if self._shutting_down:
+            return
+
+        # Tuya message quota protection (see const.py). Quiet devices keep
+        # MQTT; models known to stream every second, and devices that proved
+        # chatty earlier, stay on regular polling unless the user allows it.
+        if not self.config_entry.options.get(CONF_MQTT_ALLOW_CHATTY, False):
+            if (self.model_mapping or {}).get("mqtt_push") is False:
+                _LOGGER.info(
+                    "MQTT push is not started for model %s: this device streams a "
+                    "measurement about every second and would use up the Tuya "
+                    "message quota. Regular polling is used instead (you can allow "
+                    "MQTT in the connection options).",
+                    self.model_id,
+                )
+                return
+            if self.config_entry.data.get(CONF_MQTT_DISABLED_CHATTY):
+                _LOGGER.info(
+                    "MQTT push stays off for %s: it was switched off earlier because "
+                    "the device sends too many messages. Regular polling is used.",
+                    self.device_id,
+                )
+                return
 
         from .sharing_mqtt import SharingMQTT
 
         self.sharing_mqtt = SharingMQTT(self.hass, self)
         started = await self.sharing_mqtt.async_start()
+        if self._shutting_down:
+            await self.sharing_mqtt.async_stop()
+            return
         if started and self.sharing_mqtt.sufficient:
-            # MQTT bu cihazın TÜM DP'lerini görebiliyor -> poll'a gerek yok.
+            # MQTT ham dinleyicisi (dpId -> model dp_mapping) bu cihazın
+            # TÜM DP'lerini görebiliyor -> sık poll'a gerek yok; sadece
+            # seyrek bir güvenlik poll'u kalır (bkz. _mqtt_set_active).
             self._mqtt_set_active(True)
         elif started:
-            # MQTT bağlandı ama bu cihazın DP'lerinin bir kısmını/hiçbirini
-            # göremiyor (senin ısı pompan gibi — sadece 'switch' görünüyor).
-            # Poll'u KESİNLİKLE duraklatmıyoruz — aksi halde sensör gibi
-            # MQTT'de hiç görünmeyen değerler asla güncellenmez, sonsuza
-            # dek bayat kalır. Push burada sadece "bir şey oldu, hemen
-            # tazele" bonus tetikleyicisi olarak kullanılmaya devam eder
-            # (bkz. SharingMQTT._on_push / _mqtt_trigger_refresh),
-            # normal periyodik poll ise hiç değişmeden aynen sürer.
+            # Model dp_mapping boş: ham push'ları kodlayamıyoruz, o yüzden
+            # periyodik poll normal sıklıkta sürer.
             _LOGGER.info(
-                "MQTT bağlandı ama bu cihazın DP'lerini tam kapsamıyor — "
-                "periyodik poll (%s) duraklatılmadan devam ediyor, "
-                "push sadece ek tetikleyici olarak kullanılacak.",
+                "MQTT bağlandı ama model dp_mapping boş — periyodik poll (%s) "
+                "normal şekilde devam ediyor.",
                 self.update_interval,
             )
         else:
@@ -897,35 +964,177 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
             )
 
     def _mqtt_set_active(self, active: bool) -> None:
-        """MQTT bağlantısı sağlıklıyken (active=True) periyodik poll'u
-        duraklatır; koparsa (active=False) eski haline döndürüp bir
-        kerelik anlık yenileme tetikler. sharing_mqtt.py'nin hem
-        ilk bağlantı kurulumunda hem de kopma/yeniden bağlanma sağlık
-        kontrolünde çağırdığı tek yer burası."""
+        """MQTT bağlantısı sağlıklıyken (active=True) sık periyodik
+        poll'u kapatıp yerine SEYREK bir güvenlik poll'u koyar; koparsa
+        (active=False) eski haline döndürüp bir kerelik anlık yenileme
+        tetikler. sharing_mqtt.py'nin hem ilk bağlantı kurulumunda hem de
+        kopma/yeniden bağlanma sağlık kontrolünde çağırdığı tek yer burası.
+
+        Güvenlik poll'u update_interval'e DEĞİL ayrı bir zamanlayıcıya
+        bağlı: async_set_updated_data() (her MQTT push'unda çağrılıyor)
+        HA'nın planlı sonraki poll'unu her seferinde sıfırlıyor; ölçümler
+        saniyede bir geldiğinden update_interval tabanlı bir poll hiç
+        tetiklenmezdi. Başlangıç değerleri (ayar DP'leri) MQTT'den
+        gelmediği için ilk refresh zaten restart'ta yapılıyor."""
+        self._mqtt_cancel_safety_poll()
+
         if active:
             if self._pre_mqtt_update_interval is None:
                 self._pre_mqtt_update_interval = self.update_interval
+            # Kullanıcı daha seyrek bir aralık seçtiyse onu aşağı çekme.
+            safety = timedelta(minutes=MQTT_SAFETY_POLL_MINUTES)
+            if self._pre_mqtt_update_interval and self._pre_mqtt_update_interval > safety:
+                safety = self._pre_mqtt_update_interval
             self.update_interval = None
-            _LOGGER.info("MQTT aktif — periyodik poll duraklatıldı.")
+
+            async def _safety_poll(_now) -> None:
+                await self.async_request_refresh()
+
+            self._mqtt_safety_unsub = async_track_time_interval(
+                self.hass, _safety_poll, safety
+            )
+            _LOGGER.info(
+                "MQTT aktif — sık periyodik poll kapatıldı, güvenlik poll'u %s.", safety
+            )
         else:
             if self._pre_mqtt_update_interval is not None:
                 self.update_interval = self._pre_mqtt_update_interval
             _LOGGER.info("MQTT pasif — periyodik poll (%s) devam ediyor.", self.update_interval)
             self.hass.async_create_task(self.async_request_refresh())
 
+    def _mqtt_cancel_safety_poll(self) -> None:
+        unsub = getattr(self, "_mqtt_safety_unsub", None)
+        if unsub is not None:
+            unsub()
+            self._mqtt_safety_unsub = None
+
+    # ------------------------------------------------------------------
+    # Online takibi (cloud / MQTT) — bkz. online_tracker.py
+    # ------------------------------------------------------------------
+
+    def _refresh_online_state(self) -> None:
+        """Tracker'ın kararını is_online'a yansıtır; değiştiyse sensörleri
+        hemen günceller. Local modda is_online kendi yolundan yönetilir."""
+        if self.connection_type != "cloud":
+            return
+        now = time.time()
+        online = self.online.is_online(now)
+        if online is None or online == self.is_online:
+            return
+        self.is_online = online
+        self._previous_online = online
+        _LOGGER.info(
+            "Online status değişti: %s (silence %s min, timeout %s min)",
+            "ONLINE" if online else "OFFLINE",
+            int((self.online.silence_s(now) or 0) // 60),
+            int(self.online.timeout_s() // 60),
+        )
+        self.async_update_listeners()
+
+    def _start_online_timer(self) -> None:
+        """Dakikada bir online durumunu yeniden değerlendirir: MQTT modunda
+        poll çok seyrek, süre dolsa bile durum bu olmadan değişmezdi."""
+        if self._online_timer_unsub is not None or self.connection_type != "cloud":
+            return
+        on_unload = getattr(self.config_entry, "async_on_unload", None)
+        if on_unload is None:
+            # config_flow doğrulaması gerçek bir entry yerine vekil nesne veriyor
+            return
+        self._online_timer_unsub = async_track_time_interval(
+            self.hass, self._online_tick, timedelta(seconds=60)
+        )
+        on_unload(self._cancel_online_timer)
+
+    def _cancel_online_timer(self) -> None:
+        if self._online_timer_unsub is not None:
+            self._online_timer_unsub()
+            self._online_timer_unsub = None
+
+    async def _online_tick(self, _now) -> None:
+        self._refresh_online_state()
+        sm = self.sharing_mqtt
+        if sm is not None and sm.connected and self.online.should_verify(time.time()):
+            # Konuşkan bir cihaz beklenmedik şekilde sustu: MQTT akışı mı
+            # bozuk, cihaz mı gitti? Tek bir bulut sorgusu bunu netleştirir
+            # (bulutta yeni DP zamanı varsa cihaz yaşıyor demektir).
+            self.online.mark_verified(time.time())
+            _LOGGER.info("Chatty device went silent — running one verification poll.")
+            await self.async_request_refresh()
+
+    def _mqtt_note_message(self, last_ts, count) -> None:
+        """sharing_mqtt.py'den (event loop thread'inde): bu cihazdan bir MQTT
+        mesajı geldi. last_ts: cihazın raporlama zamanı (ms) ya da None."""
+        self.online.note_message(last_ts, time.time(), count)
+        self._refresh_online_state()
+        if (
+            self.online.stream_chatty
+            and not self._chatty_dropped
+            and self.sharing_mqtt is not None
+            and not self.config_entry.options.get(CONF_MQTT_ALLOW_CHATTY, False)
+        ):
+            self._chatty_dropped = True
+            self.hass.async_create_task(self._mqtt_drop_chatty())
+
+    async def _mqtt_drop_chatty(self) -> None:
+        """The device streams far too many messages: leave MQTT for it, go
+        back to regular polling and remember the decision, so a restart does
+        not subscribe again. Every message counts against the user's Tuya
+        message quota, so staying subscribed is not an option."""
+        _LOGGER.warning(
+            "Device %s sends a message about every second. Leaving MQTT for it to "
+            "protect the Tuya message quota; regular polling is used instead. "
+            "(Connection options: allow MQTT for chatty devices to override.)",
+            self.device_id,
+        )
+        sm = self.sharing_mqtt
+        if sm is not None:
+            await sm.async_stop()
+        self._mqtt_set_active(False)
+        self._persist_entry_data(**{CONF_MQTT_DISABLED_CHATTY: True})
+
     def _mqtt_apply_push(self, new_data: dict) -> None:
         """sharing_mqtt.py'den (zaten event loop thread'ine güvenli
-        şekilde geçmiş olarak, call_soon_threadsafe ile) çağrılır — bu
-        cihaz için MQTT'nin TÜM gerekli DP'leri kapsadığı doğrulanmış
-        (SharingMQTT._sufficient), yani gelen veriye doğrudan güvenilir."""
-        merged = {**(self.data or {}), **new_data}
+        şekilde geçmiş olarak, call_soon_threadsafe ile) çağrılır — gelen
+        her DP, "yeterli/yetersiz" ayrımına BAKILMAKSIZIN koşulsuz
+        uygulanır (bkz. sharing_mqtt.py._on_raw_message). "Yeterlilik"
+        sadece periyodik poll'u duraklatıp duraklatmama kararında
+        kullanılıyor — MQTT'nin gördüğü her DP, kapsama ne olursa olsun
+        doğru ve güvenilir bir anlık güncelleme."""
+        current = self.data or {}
+        def _same(code: str, new) -> bool:
+            old = current.get(code)
+            if isinstance(old, dict) and isinstance(new, dict):
+                return old.get("value", object()) == new.get("value", object())
+            return old == new
+
+        if current and all(_same(code, value) for code, value in new_data.items()):
+            # Nothing changed (devices repeat unchanged values): skip the
+            # whole entity update.
+            return
+        merged = {**current, **new_data}
         self.async_set_updated_data(merged)
 
     async def _mqtt_trigger_refresh(self) -> None:
-        """sharing_mqtt.py'den çağrılır — bu cihaz için MQTT'nin
-        gördüğü DP kümesi YETERSİZ, o yüzden push'un İÇERİĞİNE hiç
-        bakmadan, sadece "bir şey değişti" sinyali olarak alıp tam bir
-        API sorgusu tetikliyoruz."""
+        """sharing_mqtt.py'den çağrılır — bu cihaz için MQTT'nin gördüğü
+        DP kümesi YETERSİZ (bkz. SharingMQTT.sufficient), o yüzden her
+        push'ta (_mqtt_apply_push'a EK olarak, onun yerine değil) "bir
+        şey değişti" sinyali olarak da alıp tam bir API sorgusu
+        tetikliyoruz — push'un hiç tanımadığımız/görmediğimiz DP'leri de
+        bu şekilde eninde sonunda periyodik pollün kapsamına giriyor.
+
+        Debounce: kullanıcının kendi ayarladığı poll süresinden
+        (self.update_interval) daha sık tetiklenmez. Standart-dışı
+        DP'lerini sık güncelleyen cihazlarda her ham push'un ayrı bir
+        Cloud API çağrısına dönüşmesi, kullanıcının aylık API kotasını
+        hızla eritebiliyordu — bu, push'un İÇERİĞİNİ uygulamayı
+        (_mqtt_apply_push, her zaman koşulsuz çalışır) etkilemiyor,
+        sadece bu EKSTRA tam-sorguyu kullanıcının zaten beklediği
+        sıklıkla sınırlıyor."""
+        interval = self.update_interval.total_seconds() if self.update_interval else 60.0
+        now = time.monotonic()
+        if now - self._last_mqtt_trigger_refresh < interval:
+            return
+        self._last_mqtt_trigger_refresh = now
         await self.async_request_refresh()
 
     def _optimistic_update(self, code: str, value: Any) -> None:
@@ -1038,6 +1247,9 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
       
         return signature
 
+    def _has_cloud_credentials(self) -> bool:
+        return bool(self.access_id and self.access_key and self.api_endpoint)
+
     async def _get_token(self) -> bool:
         """Get access token from Tuya API - hem cloud hem local için kullanılır."""
         import time as _time
@@ -1045,6 +1257,15 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
             _LOGGER.debug("Token hâlâ geçerli (%.0f sn kaldı), yeniden alınmıyor",
                           self._token_expires_at - _time.time())
             return True
+
+        # A device set up as "Local (manual)" has no cloud credentials at all;
+        # without this check the signing code fails with a cryptic
+        # "NoneType + str" error.
+        if not self._has_cloud_credentials():
+            raise UpdateFailed(
+                "No cloud credentials (Access ID / Access Key / region) are "
+                "saved for this device, so the Tuya cloud cannot be used"
+            )
 
         try:
             t = str(int(time.time() * 1000))
@@ -1109,6 +1330,39 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
     # CİHAZ BİLGİSİ
     # ============================================================================
 
+    def _known_device_name(self) -> str | None:
+        """The device name we already know without asking the cloud: the copy
+        saved in the entry, else the name Home Assistant's device registry has
+        from earlier cloud runs. Entity unique_ids are built from the name, so
+        falling back to a generic one would create duplicate entities."""
+        name = self.config_entry.data.get(CONF_CACHED_DEVICE_NAME)
+        if name:
+            return name
+        try:
+            from homeassistant.helpers import device_registry as dr
+
+            device = dr.async_get(self.hass).async_get_device(
+                identifiers={(DOMAIN, self.device_id)}
+            )
+            if device is not None and device.name:
+                return device.name
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    def _apply_known_device_name(self) -> None:
+        name = self._known_device_name()
+        if not name:
+            return
+        self.device_name = name
+        self.device_info = DeviceInfo(
+            identifiers={(DOMAIN, self.device_id)},
+            name=name,
+            manufacturer=DEFAULT_MANUFACTURER,
+            model=DEFAULT_MODEL,
+        )
+        _LOGGER.info("Cloud did not answer; keeping the known device name: %s", name)
+
     async def get_device_info(self) -> dict:
         """Get device information."""
         if self.connection_type == "cloud":
@@ -1145,6 +1399,13 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
                     device_data = result['result']
                     self.device_name = device_data.get('name', DEFAULT_NAME)
                     product_name = device_data.get('product_name', DEFAULT_MODEL)
+                    # Entity unique_ids are derived from this name, so keep a
+                    # copy for local mode (no cloud there).
+                    if (
+                        device_data.get('name')
+                        and self.config_entry.data.get(CONF_CACHED_DEVICE_NAME) != self.device_name
+                    ):
+                        self._persist_entry_data(**{CONF_CACHED_DEVICE_NAME: self.device_name})
                   
                     _LOGGER.info("Device name set to: %s", self.device_name)
                   
@@ -1157,13 +1418,20 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
                     return device_data
                 else:
                     _LOGGER.warning("Failed to get device info, using default name: %s", DEFAULT_NAME)
+                    self._apply_known_device_name()
                     return {}
                   
             except Exception as err:
                 _LOGGER.error("Error getting device info: %s", str(err))
+                self._apply_known_device_name()
                 return {}
         else:
-            self.device_name = f"Tuya Heat Pump (Local) {self.device_id[-6:]}"
+            # Keep the exact cloud name when we know it: entity unique_ids
+            # are built from it, so a different name would create duplicates.
+            self.device_name = (
+                self._known_device_name()
+                or f"Tuya Heat Pump (Local) {self.device_id[-6:]}"
+            )
             self.device_info = DeviceInfo(
                 identifiers={(DOMAIN, self.device_id)},
                 name=self.device_name,
@@ -1201,6 +1469,18 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
             self._build_dp_mapping()
             return {}
         # ────────────────────────────────────────────────────────────────────────
+
+        if not self._has_cloud_credentials():
+            _LOGGER.warning(
+                "No saved model and no cloud credentials for %s: using the "
+                "default model mapping. Re-add the device with "
+                "Local (manual) and pick its model to get the right entities.",
+                self.device_id,
+            )
+            self.model_id = "default"
+            self.model_mapping = load_model_mapping("default")
+            self._build_dp_mapping()
+            return {}
 
         try:
             # _get_token() artık expiry'yi kendi içinde kontrol ediyor,
@@ -1607,8 +1887,8 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
                     return await self._async_update_data()
                
                 if response.status_code != 200:
-                    self.is_online = False
-                    _LOGGER.info("Online status değişti: OFFLINE (HTTP %s)", response.status_code)
+                    self.cloud_reachable = False
+                    _LOGGER.info("Cloud API unreachable (HTTP %s) — device online status unchanged", response.status_code)
                     self.async_update_listeners()
                     raise UpdateFailed(f"HTTP error {response.status_code}")
                
@@ -1619,35 +1899,25 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
                         self.access_token = None
                         self._token_expires_at = 0.0
                         return await self._async_update_data()
-                    self.is_online = False
-                    _LOGGER.info("Online status değişti: OFFLINE (API error: %s)", msg)
+                    self.cloud_reachable = False
+                    self.quota_exhausted = "quota" in msg.lower()
+                    _LOGGER.info("Cloud API error (%s) — device online status unchanged", msg)
                     self.async_update_listeners()
                     raise UpdateFailed(f"API error: {msg}")
                
-                current_time = int(time.time() * 1000)
                 properties = result.get('result', {}).get('properties', [])
-               
+                # The cloud poll gives the time the device last reported each
+                # DP: feed the newest one to the online tracker.
+                self.cloud_reachable = True
+                self.quota_exhausted = False
                 if properties:
                     latest_timestamp = max(prop.get('time', 0) for prop in properties)
-                    time_diff = current_time - latest_timestamp
-                   
-                    scan_interval_ms = self.update_interval.total_seconds() * 1000 if self.update_interval else 180000
-                    tolerance_ms = scan_interval_ms + (60 * 1000)  # +1 dakika
-                   
-                    if time_diff > tolerance_ms:
-                        self.is_online = False
-                        _LOGGER.info("Device OFFLINE - data %s seconds old", time_diff // 1000)
-                    else:
-                        self.is_online = True
-                        _LOGGER.debug("Device ONLINE - fresh data (%s seconds old)", time_diff // 1000)
+                    self.online.note_cloud(latest_timestamp, time.time())
                 else:
-                    self.is_online = False
-                    _LOGGER.info("Device OFFLINE - no properties")
-               
-                if self._previous_online != self.is_online:
-                    _LOGGER.info("Online status değişti: %s", "ONLINE" if self.is_online else "OFFLINE")
-                    self._previous_online = self.is_online
-               
+                    _LOGGER.info("Cloud returned no properties — online status unchanged")
+                self._refresh_online_state()
+                self._start_online_timer()
+
                 self.async_update_listeners()
                
                 data = {}
@@ -1680,10 +1950,8 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
                 # flow so the user actually sees why the data is gone.
                 raise
             except Exception as err:
-                self.is_online = False
-                if self._previous_online != self.is_online:
-                    _LOGGER.info("Online status değişti: OFFLINE (exception: %s)", err)
-                    self._previous_online = self.is_online
+                self.cloud_reachable = False
+                _LOGGER.info("Cloud request failed (%s) — device online status unchanged", err)
                 self.async_update_listeners()
                 raise UpdateFailed(f"Error: {str(err)}")
       
@@ -1706,16 +1974,25 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
                 status = await self.hass.async_add_executor_job(self._local_status)
               
                 if not status or 'dps' not in status:
-                    _LOGGER.warning("No 'dps' in status response - retrying once")
+                    # tinytuya reports a failure as a dict, not an exception,
+                    # e.g. {"Error": "...", "Err": "905"}; the code tells a
+                    # dropped connection (901/905) from a late (902) or
+                    # undecodable (904/914) reply, so it goes in the log.
+                    _LOGGER.warning(
+                        "No 'dps' in status response (%s) - retrying once",
+                        self._describe_local_failure(status),
+                    )
                     await asyncio.sleep(1.0)
                     status = await self.hass.async_add_executor_job(self._local_status)
                   
                     if not status or 'dps' not in status:
+                        reason = self._describe_local_failure(status)
                         self.is_online = False
-                        _LOGGER.info("Online status değişti: OFFLINE (local status başarısız)")
+                        _LOGGER.info("Online status değişti: OFFLINE (local status başarısız: %s)", reason)
                         self.async_update_listeners()
-                        raise UpdateFailed("No 'dps' in local status response after retry")
+                        raise UpdateFailed(f"No 'dps' in local status response after retry ({reason})")
               
+                self.online.note_local(time.time())
                 self.is_online = True
                 if self._previous_online != self.is_online:
                     _LOGGER.info("Online status değişti: ONLINE")
@@ -1728,6 +2005,20 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
                 await self._async_request_hidden_dps(data)
                 return data
           
+            except TimeoutError as err:
+                # Upstream #106: a socket-lock timeout means the device's
+                # Wi-Fi module was briefly busy, not gone. With earlier data,
+                # skip this poll and keep showing it.
+                if self.data and "Local socket lock" in str(err):
+                    _LOGGER.debug("Local poll skipped (%s), keeping last data", err)
+                    return self.data
+                self.is_online = False
+                if self._previous_online != self.is_online:
+                    _LOGGER.info("Online status değişti: OFFLINE (local exception: %s)", err)
+                    self._previous_online = self.is_online
+                self.async_update_listeners()
+                raise UpdateFailed(f"Local error: {str(err)}")
+
             except Exception as err:
                 self.is_online = False
                 if self._previous_online != self.is_online:

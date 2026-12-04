@@ -166,6 +166,26 @@ class TuyaHeatpumpNumber(NumberEntity):
                 _LOGGER.warning("Conversion failed for raw %s: %s", self._number_code, err)
                 return raw_value
 
+        # Optional: read the value from a field inside a raw DP ("state_raw")
+        # while writes still go to the plain DP.
+        if (state_raw := self._config.get("state_raw")) is not None:
+            raw_source = resolve_raw_source(self.coordinator, state_raw)
+            if raw_source and self.coordinator.data and raw_source in self.coordinator.data:
+                raw_value = decode_raw_field(
+                    self.coordinator.data[raw_source].get('value'),
+                    state_raw['field_index'],
+                    state_raw.get('encoding', 'uint8'),
+                )
+                if raw_value is not None:
+                    try:
+                        result = Conversion(
+                            state_raw.get('conversion', 'value')
+                        ).convert(raw_value)
+                        return float(result) if isinstance(result, (int, float)) else result
+                    except Exception as err:
+                        _LOGGER.warning("State conversion failed for %s: %s", self._number_code, err)
+            # Raw value not available (yet): fall through to the plain DP.
+
         if not self.coordinator.data or self._lookup_code not in self.coordinator.data:
             return None
             
@@ -265,6 +285,10 @@ class TuyaHeatpumpNumber(NumberEntity):
             self.coordinator.data is not None
         ):
             return False
+        if (state_raw := self._config.get("state_raw")) is not None:
+            raw_source = resolve_raw_source(self.coordinator, state_raw)
+            if raw_source is not None and raw_source in self.coordinator.data:
+                return True
         if self._lookup_code in self.coordinator.data:
             return True
         # DP the schema knows but the poll data currently lacks → keep

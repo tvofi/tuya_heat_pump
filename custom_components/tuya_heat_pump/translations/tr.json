@@ -2,6 +2,14 @@
     "config": {
         "step": {
             "user": {
+                "title": "Tuya Isı Pompası Kurulumu",
+                "description": "Bu cihazı nasıl kurmak istiyorsunuz?\n\n• Bulut / IoT Platform: Tuya IoT Platform bilgilerinizi (Access ID ve Key) kullanır. Bulut modu için gereklidir; buradaki yerel mod da modeli buluttan okur.\n• Yerel (manuel, bulut yok): cihaz kimliğini, IP adresini, local key'i ve protokolü siz girersiniz, modeli de siz seçersiniz. Tuya hesabı ya da API olmadan çalışır.",
+                "menu_options": {
+                    "cloud_setup": "Bulut / IoT Platform bilgileri",
+                    "local_manual": "Yerel (manuel, bulut ya da API gerekmez)"
+                }
+            },
+            "cloud_setup": {
                 "data": {
                     "access_id": "Access ID",
                     "access_key": "Access Key",
@@ -16,6 +24,21 @@
                 "description": "Tuya IoT Platform bilgilerinizi girin ve bağlantı türünü seçin\n\n• Cloud: Çoğu kullanıcı için önerilir, internet üzerinden çalışır\n• Local: Daha hızlı, API limiti yok, cihaz yerel ağda olmalı\n\nMQTT (anlık güncelleme, opsiyonel) için: Tuya uygulamanızda Profil → Ayarlar → Hesap ve Güvenlik → User Code yoluyla kodu bulup aşağıya girin. Bu özelliğin faydası cihazdan cihaza değişir — bazı cihazlarda tüm veriler anlık gelir, bazılarında Tuya'nın kendi kısıtlaması yüzünden sınırlı kalır (böyle durumda entegrasyon otomatik olarak periyodik sorgulamaya devam eder). Boş bırakırsanız bu adım tamamen atlanır — geri kalan her şey aynen çalışır.",
                 "title": "Tuya Isı Pompası Kurulumu"
             },
+            "local_manual": {
+                "title": "Yerel Cihaz Kurulumu (bulut yok)",
+                "description": "Cihaz bilgilerini girin. Tuya bulutuna hiçbir şey gönderilmez.\n\nCihaz Home Assistant ile aynı ağda olmalıdır. Cihaz kimliğini ve local key'i Tuya IoT Platform'da ya da tuya-qr / tinytuya araçlarıyla bulabilirsiniz.\n\nCihazınıza uyan modeli seçin. Emin değilseniz varsayılan ısı pompası modelini seçin.",
+                "data": {
+                    "device_id": "Cihaz Kimliği (Device ID)",
+                    "ip": "Cihaz IP Adresi",
+                    "local_key": "Local Key",
+                    "protocol": "Protokol Sürümü",
+                    "model": "Cihaz modeli",
+                    "name": "Cihaz adı (isteğe bağlı)"
+                },
+                "data_description": {
+                    "name": "Varlık kimliklerini oluşturmak için kullanılır. Boş bırakırsanız \"Tuya Heat Pump (Local)\" ve ardından cihaz kimliğinin son 6 karakteri kullanılır."
+                }
+            },
             "local": {
                 "data": {
                     "ip": "Cihaz IP Adresi",
@@ -27,13 +50,13 @@
             },
             "cloud_options": {
                 "data": {
-                    "scan_interval": "Sensör Yenileme Süresi (dakika)",
+                    "scan_interval": "Yenileme Süresi (dakika)",
                     "auto_discovery": "Eşlenmemiş veri noktalarını otomatik keşfet (cihazın bildirdiği her register'ı göster)"
                 },
                 "data_description": {
                     "auto_discovery": "Açıkken, model dosyasında tanımlı olmayan ama cihazın bildirdiği her veri noktası (Tuya şemasına göre sensör, anahtar, sayı veya seçim olarak) ek bir varlık olarak gösterilir. Keşfedilen varlıklar 'discovered' özniteliğiyle işaretlenir; yazılabilir olanlar Yapılandırma altında görünür. Sadece model dosyasındaki varlıkları tutmak için kapatın."
                 },
-                "description": "Cloud bağlantısı için sensör yenileme süresini ayarlayın\n\nDüşük değerler = daha hızlı güncellemeler ama daha çok API çağrısı\n\nBundan sonra bu cihaz için opsiyonel bir termostat (climate) kartı sorulacak — varsayılan kapalı, isterseniz atlayabilirsiniz.",
+                "description": "Sensör değerlerinin Tuya Cloud API'sinden ne sıklıkla yenileneceğini ayarlayın.\n\n{mqtt_hint}\n\nDüşük değerler = daha hızlı güncelleme ama daha çok API çağrısı.\n\nBundan sonra bu cihaz için opsiyonel bir termostat (climate) kartı sorulacak — varsayılan kapalı, isterseniz atlayabilirsiniz.",
                 "title": "Cloud Yapılandırması"
             },
             "cloud_qr": {
@@ -72,7 +95,9 @@
             "invalid_auth": "Geçersiz kimlik doğrulama",
             "unknown": "Beklenmeyen hata",
             "qr_not_confirmed": "QR kod henüz uygulamada taranmadı/onaylanmadı — tekrar deneyin, ya da henüz taramadıysanız şimdi tarayın",
-            "qr_request_failed": "Tuya'dan QR kod istenemedi. User Code'unuzu kontrol edip tekrar deneyin."
+            "qr_request_failed": "Tuya'dan QR kod istenemedi. User Code'unuzu kontrol edip tekrar deneyin.",
+            "invalid_temp_range": "Minimum sıcaklık maksimumdan küçük olmalı.",
+            "same_mode_values": "Isıtma ve soğutma için iki farklı değer seçilmeli."
         },
         "abort": {
             "already_configured": "⚠️ Bu cihaz zaten eklenmiş! Lütfen Ayarlar > Cihazlar ve Servisler'den kontrol edin."
@@ -85,19 +110,23 @@
                 "menu_options": {
                     "connection_options": "Bağlantı Ayarları",
                     "climate_options": "Termostat (Climate) Kartı",
-                    "defrost_options": "Defrost Sinyali (isteğe bağlı)"
+                    "defrost_options": "Defrost Sinyali (isteğe bağlı)",
+                    "switch_to_local": "Yerele geç (bulutsuz)"
                 },
                 "title": "Tuya Isı Pompası Yapılandırması"
             },
             "cloud_options": {
                 "data": {
-                    "scan_interval": "Sensör Yenileme Süresi (dakika)",
-                    "auto_discovery": "Eşlenmemiş veri noktalarını otomatik keşfet (cihazın bildirdiği her register'ı göster)"
+                    "scan_interval": "Yenileme Süresi (dakika)",
+                    "auto_discovery": "Eşlenmemiş veri noktalarını otomatik keşfet (cihazın bildirdiği her register'ı göster)",
+                    "offline_timeout_minutes": "Cihazı şu kadar dakika sessizlikten sonra çevrimdışı say (0 = otomatik)",
+                    "mqtt_allow_chatty": "Saniyede bir mesaj gönderen cihazlarda da MQTT'ye izin ver"
                 },
                 "data_description": {
-                    "auto_discovery": "Açıkken, model dosyasında tanımlı olmayan ama cihazın bildirdiği her veri noktası (Tuya şemasına göre sensör, anahtar, sayı veya seçim olarak) ek bir varlık olarak gösterilir. Keşfedilen varlıklar 'discovered' özniteliğiyle işaretlenir; yazılabilir olanlar Yapılandırma altında görünür. Sadece model dosyasındaki varlıkları tutmak için kapatın."
+                    "auto_discovery": "Açıkken, model dosyasında tanımlı olmayan ama cihazın bildirdiği her veri noktası (Tuya şemasına göre sensör, anahtar, sayı veya seçim olarak) ek bir varlık olarak gösterilir. Keşfedilen varlıklar 'discovered' özniteliğiyle işaretlenir; yazılabilir olanlar Yapılandırma altında görünür. Sadece model dosyasındaki varlıkları tutmak için kapatın.",
+                    "mqtt_allow_chatty": "Kapalı (önerilen): yaklaşık saniyede bir ölçüm gönderen cihazlar (ısı pompaları gibi) MQTT'de tutulmaz; çünkü her mesaj Tuya IoT Core mesaj kotasından düşer ve tek bir cihaz kotayı birkaç günde bitirebilir. Bunun yerine normal sorgulama kullanılır. Kotanızın yettiğini biliyorsanız açın."
                 },
-                "description": "Sensör yenileme süresini ayarlayın\n\nDüşük değerler = daha hızlı güncellemeler ama daha çok API çağrısı",
+                "description": "Sensör değerlerinin Tuya Cloud API'sinden ne sıklıkla yenileneceğini ayarlayın.\n\n{mqtt_hint}\n\nDüşük değerler = daha hızlı güncelleme ama daha çok API çağrısı.",
                 "title": "Cloud Cihaz Ayarları"
             },
             "local_options": {
@@ -145,7 +174,22 @@
                 "data_description": {
                     "defrost_entity": "Herhangi bir binary_sensor: açık = defrost yapıyor, kapalı = yapmıyor. Yerleşik tahmine dönmek için temizleyin."
                 }
+            },
+            "switch_to_local": {
+                "title": "Yerele Geç",
+                "description": "Bu cihazı ({device_id}) yerel moda geçirin. Bunun için bulut hiç kullanılmaz: cihazın IP adresini, local key'ini ve protokol sürümünü girin.\n\nKayıt, varlıklar, adlar ve otomasyonlar olduğu gibi kalır. Kayıtlı model yoksa modeli de seçersiniz.",
+                "data": {
+                    "ip": "Cihaz IP Adresi",
+                    "local_key": "Local Key",
+                    "protocol": "Protokol Sürümü",
+                    "model": "Cihaz modeli"
+                }
             }
+        },
+        "error": {
+            "invalid_temp_range": "Minimum sıcaklık maksimumdan küçük olmalı.",
+            "same_mode_values": "Isıtma ve soğutma için iki farklı değer seçilmeli.",
+            "cannot_connect": "Bağlanılamadı"
         }
     },
     "entity": {

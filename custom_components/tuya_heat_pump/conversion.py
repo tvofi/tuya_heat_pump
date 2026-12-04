@@ -11,6 +11,8 @@ class Conversion:
                     "bool": bool,
                     "float": float,
                     "int": int,
+                    "round": round,
+                    "abs": abs,
                 },
             },
         )
