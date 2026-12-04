@@ -5,8 +5,8 @@ Windmi: dp 102 ``DEF``, 强制除霜, read/write) and nothing that reports the
 controller's own automatic defrost cycles. Two sources fill that gap:
 
 1. An external binary sensor chosen in the integration options (for
-   example a Modbus sensor on the unit's running-mode register; see
-   docs/modbus/README.md). When set, it is the only source.
+   example the ESPHome "HP defrost" binary sensor,
+   github.com/tvofi/esphome-heating-monitor). When set, it is the only source.
 2. Otherwise a heuristic, driven by a model file's ``DEFROST_DETECTION``
    dict. A reverse-cycle defrost pulls heat out of the water loop, so
    the leaving water falls below the entering water while the unit is

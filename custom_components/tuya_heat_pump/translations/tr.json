@@ -167,7 +167,7 @@
             },
             "defrost_options": {
                 "title": "İsteğe bağlı: Defrost Sinyali",
-                "description": "Isı pompasının defrost yaptığını bildiren bir binary sensor seçin, örneğin cihazın çalışma modu register'ını okuyan bir Modbus sensörü (Rotenso Windmi: register 45, değer 7 = Defrost; bkz. docs/modbus/README.md). Seçildiğinde Defrost sensöründe ve ısıtma çıkışı / güç tahminlerinde yerleşik defrost tahmininin yerini alır. Yerleşik tahmini kullanmak için boş bırakın (modelde varsa).",
+                "description": "Isı pompasının defrost yaptığını bildiren bir binary sensor seçin, örneğin esphome-heating-monitor ESPHome projesinin \"HP defrost\" sensörü (Rotenso Windmi). Seçildiğinde Defrost sensöründe ve ısıtma çıkışı / güç tahminlerinde yerleşik defrost tahmininin yerini alır. Yerleşik tahmini kullanmak için boş bırakın (modelde varsa).",
                 "data": {
                     "defrost_entity": "Defrost varlığı"
                 },

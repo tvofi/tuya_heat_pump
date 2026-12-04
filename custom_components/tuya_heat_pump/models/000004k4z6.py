@@ -52,7 +52,7 @@ MODEL_NAME = "Rotenso Windmi Heat Pump (000004k4z6)"
 # parameters (backup heater, tank heater, double zone, curves, ambient
 # limits ...). Those are only reachable over the unit's Modbus RTU port
 # (A/B/E terminals, GCHV register table in the installation manual,
-# pages 122-123): see docs/modbus/README.md.
+# pages 122-123): see github.com/tvofi/esphome-heating-monitor.
 #
 # Notes:
 #   - Tw2 (dp 114) and T1B (dp 116) return a -30 sentinel when the probe
@@ -78,9 +78,9 @@ MODEL_NAME = "Rotenso Windmi Heat Pump (000004k4z6)"
 #     bitmap has no defrost bit). dp 102 is exposed only as the "Force
 #     Defrost" switch. The "Defrost (suspected)" binary sensor is derived
 #     by DEFROST_DETECTION below (see defrost.py); the real state is
-#     Modbus register 45 (running mode 7 = Defrost), which can replace
-#     the heuristic through the integration's "defrost entity" option
-#     (docs/modbus/README.md).
+#     the ESPHome "HP defrost" binary sensor (github.com/tvofi/
+#     esphome-heating-monitor), which can replace the heuristic through
+#     the integration's "defrost entity" option.
 #   - timer (dp 16) is a raw DP that comes without a value field
 #     (handled safely by the coordinator). Register discovery exposes
 #     it as a disabled diagnostic sensor.
@@ -375,8 +375,8 @@ BINARY_SENSOR_TYPES = {
 # drops below inlet (Tin, dp 101) while the unit is in a heating mode,
 # and the outdoor coil (T3, dp 115) and the T4 probe (dp 105, mounted at
 # the outdoor unit) warm up. Thresholds are the defaults in defrost.py.
-# A binary_sensor chosen as the integration's "defrost entity" (e.g. a
-# Modbus register 45 sensor) overrides this heuristic.
+# A binary_sensor chosen as the integration's "defrost entity" (e.g. the
+# ESPHome "HP defrost" binary sensor) overrides this heuristic.
 DEFROST_DETECTION = {
     "mode": "mode",
     "heating_modes": ["heat", "HEATDHW", "DHW"],
