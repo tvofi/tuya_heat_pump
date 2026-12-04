@@ -144,7 +144,8 @@ appear in `schema` (backup heater, tank heater, double zone, weather curves,
 ambient limits, …), the Tuya module simply does not expose it and no model
 file can add it. These parameters are available on the unit's Modbus port
 instead: see [modbus/README.md](modbus/README.md) for ready-made Home
-Assistant packages (Rotenso Windmi / GCHV, and Midea M-Thermal OEMs).
+Assistant packages (Midea M-Thermal OEMs) or, for the Rotenso Windmi / GCHV,
+the ESPHome project [esphome-heating-monitor](https://github.com/tvofi/esphome-heating-monitor).
 
 ## 8. Contribute it back
 
