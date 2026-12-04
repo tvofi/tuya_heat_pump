@@ -180,6 +180,10 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
         self._debounce_delay = 1.0   # 1 saniye
         # Son gönderilen değer cache (geri alma sorunu için)
         self._sent_value_cache = {}  # code → (value, timestamp)
+        # Local mode: DPs missing from status() are requested explicitly,
+        # but not on every poll (see _async_request_hidden_dps).
+        self._last_dp_request = 0.0
+        self._DP_REQUEST_INTERVAL = 300.0
         self._cache_timeout = 8.0    # 8 saniye
 
         self.device_info = DeviceInfo(
@@ -404,6 +408,47 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
             dp_id for dp_id, code in self.raw_code_by_dp_id.items()
             if code not in data
         ]
+
+    def dp_known(self, config: dict) -> bool:
+        """True when the model marks this entity's DP as always_available.
+
+        Cloud shadow and local status frames carry only DPs the device has
+        (re)reported lately, so a rarely-changed setting can drop out of
+        coordinator.data although the unit still supports it. A model file
+        can set "always_available": True on such an entity to keep it
+        available (state unknown) until the device reports it again.
+        Raw-field entities are excluded: they decode a payload DP that
+        must be present for the value to mean anything."""
+        if not isinstance(config, dict) or "field_index" in config:
+            return False
+        return bool(config.get("always_available")) and config.get("dp_id") is not None
+
+    async def _async_request_hidden_dps(self, data: dict) -> None:
+        """Local mode: ask the device for every DP id of the model that has
+        not shown up in a status frame yet.
+
+        Devices answer status() with the DPs they consider "reportable";
+        settings and counters are often left out until explicitly
+        requested. Raw DPs are already handled on every poll (see
+        _pending_raw_dp_ids); this covers the rest and is throttled so a
+        DP the device does not have does not cause a request storm."""
+        if not self.local_device or not self.dp_mapping:
+            return
+        now = time.time()
+        if now - self._last_dp_request < self._DP_REQUEST_INTERVAL:
+            return
+        missing = sorted(
+            dp_id for dp_id, code in self.dp_mapping.items()
+            if code not in (data or {}) and dp_id not in self.raw_code_by_dp_id
+        )
+        if not missing:
+            return
+        self._last_dp_request = now
+        try:
+            await self.hass.async_add_executor_job(self._local_updatedps, missing)
+            _LOGGER.debug("Requested %d hidden DPs from device: %s", len(missing), missing)
+        except Exception as err:  # never let this break the poll
+            _LOGGER.debug("updatedps(%s) failed: %s", missing, err)
 
     # ============================================================================
     # LOCAL LISTENER
@@ -1720,6 +1765,7 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
 
                 data = self._process_local_dps(status['dps'])
                 self._apply_sent_cache(data)
+                await self._async_request_hidden_dps(data)
                 return data
 
             except TimeoutError as err:

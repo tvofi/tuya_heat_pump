@@ -262,3 +262,11 @@ SELECT_TYPES = {
         },
     },
 }
+
+# Every setting above (switch / number / select) is a DP of this unit, and
+# some are reported only on change (e.g. dp 110 night_mode, only right after
+# a write). Keep them available (state unknown) while the value is missing
+# from the poll data. Sensors are left alone so a dropped reading shows as such.
+for _settings in (SWITCH_TYPES, NUMBER_TYPES, SELECT_TYPES):
+    for _config in _settings.values():
+        _config["always_available"] = True

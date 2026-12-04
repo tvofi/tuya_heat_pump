@@ -47,7 +47,10 @@ async def async_setup_entry(
                 pending.append((sensor_code, sensor_config))
             continue
         lookup_code = sensor_config.get("code", sensor_code)
-        if coordinator.data and lookup_code in coordinator.data:
+        if (
+            (coordinator.data and lookup_code in coordinator.data)
+            or coordinator.dp_known(sensor_config)
+        ):
             binary_sensors.append(TuyaHeatpumpBinarySensor(coordinator, sensor_code, sensor_config))
             _LOGGER.info("Adding binary sensor: %s (%s)", sensor_config.get('name', sensor_code), sensor_code)
         else:
@@ -313,11 +316,16 @@ class TuyaHeatpumpBinarySensor(BinarySensorEntity):
         """Return if entity is available."""
         key = (resolve_raw_source(self.coordinator, self._config)
                if "field_index" in self._config else self._lookup_code())
-        return (
+        if not (
             self.coordinator.last_update_success and
-            self.coordinator.data is not None and
-            key in self.coordinator.data
-        )
+            self.coordinator.data is not None
+        ):
+            return False
+        if key in self.coordinator.data:
+            return True
+        # A DP the model marks always_available stays available (state
+        # unknown) while the poll data lacks it (coordinator.dp_known).
+        return self.coordinator.dp_known(self._config)
 
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""
