@@ -3,6 +3,7 @@
 MODEL_NAME = "Alps Exclusive Heat Pump (f3w5t8)"
 # ====================================================
 # Alps Exclusive (f3w5t8 variant) @jorisijji, issue #70
+# Also sold as: Michl SMP0/V2 -- confirmed by @WW-home, issue #54
 # ====================================================
 # This is a DIFFERENT Tuya modelId from the Alps Exclusive already
 # supported (du1wh4) — same brand, different internal hardware batch.
@@ -132,6 +133,29 @@ BINARY_SENSOR_TYPES = {
         "name": "Extra Fault Status",
         "device_class": "problem",
         "conversion": "value != 0",
+    },
+    # Producing Hot Water (dp 102, status_parameter_group_2 field 5) --
+    # issue #110 (@Markus8510). Identified from a 24-minute continuous
+    # raw_explorer.py recording (473 polls, ~3s apart) covering a live
+    # DHW-to-heating transition: this field changed EXACTLY ONCE in the
+    # whole recording, 1 -> 0, at the same moment (within ~3s) that
+    # tank-top (DHW) temperature stopped rising and tank-middle (heating)
+    # temperature started climbing. It also matches two independent
+    # reference snapshots taken a week earlier and labelled by hand:
+    # 1 while the device was confirmed making hot water, 0 while
+    # confirmed heating. A second field (dp 140 / parameter_group_23
+    # field 6: 0 -> 100 at the same transition, also matching both
+    # labelled snapshots) independently corroborates this but isn't
+    # exposed separately to avoid a redundant entity.
+    "producing_hot_water": {
+        "dp_id": 102,
+        "code": "producing_hot_water",
+        "raw_source": "status_parameter_group_2",
+        "field_index": 5,
+        "encoding": "int32_be",
+        "name": "Producing Hot Water",
+        "icon": "mdi:water-thermometer",
+        "conversion": "value == 1",
     },
 }
 
@@ -1059,5 +1083,21 @@ SELECT_TYPES = {
             "c": "Celsius",
             "f": "Fahrenheit",
         },
+    },
+    # P22 - condensation mode (parameter_group_1, field 11). 0 = fixed
+    # condensation (uses the heating setpoint), 1 = weather-compensated
+    # (floating, follows the heating curve). Confirmed as 1 on a unit set to
+    # floating condensation. @Markus8510, issue #120. Changing it rewrites
+    # the whole parameter block with only this field changed; not yet
+    # tested on a real unit.
+    "p22_condensation_mode": {
+        "dp_id": 118,
+        "code": "p22_condensation_mode",
+        "raw_source": "parameter_group_1",
+        "field_index": 11,
+        "encoding": "int32_be",
+        "name": "Condensation Mode",
+        "icon": "mdi:heat-wave",
+        "options": {"0": "Fixed", "1": "Weather-compensated"},
     },
 }
