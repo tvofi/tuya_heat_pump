@@ -121,9 +121,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         coordinator: TuyaScaleDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
-        coordinator.cancel_background_tasks()
+        # Sends debounced writes still waiting, then stops the tasks and
+        # closes the local socket.
+        await coordinator.async_close_local()
         # The MQTT start runs in the background for several seconds;
-        # cancel_background_tasks() above set the shutdown flag so it stands
+        # async_close_local() above set the shutdown flag so it stands
         # down, and stopping here also stops a connection it already created
         # (SharingMQTT remembers the stop and cleans up after itself).
         if coordinator.sharing_mqtt is not None:

@@ -162,6 +162,11 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
         self._last_mqtt_trigger_refresh = 0.0
         # Debounce için (local)
         self._pending_commands = {}  # code → (value, task)
+        # code → the debounce task currently handing its value to the device
+        self._sending_codes: dict[str, asyncio.Task] = {}
+        # Shutdown state (see async_close_local).
+        self._closing = False
+        self._local_closed = False
         self._debounce_delay = 1.0   # 1 saniye
         # Son gönderilen değer cache (geri alma sorunu için)
         self._sent_value_cache = {}  # code → (value, timestamp)
@@ -422,6 +427,7 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
                 "receive()/status() çağrısı meşgul tutuyor)"
             )
         try:
+            self._raise_if_closed()
             return self.local_device.status()
         finally:
             self._local_socket_lock.release()
@@ -447,6 +453,7 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
         if not self._local_socket_lock.acquire(timeout=self._LOCK_ACQUIRE_TIMEOUT):
             raise TimeoutError("Local socket lock alınamadı (receive)")
         try:
+            self._raise_if_closed()
             return self.local_device.receive()
         finally:
             self._local_socket_lock.release()
@@ -462,6 +469,7 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
         if not self._local_socket_lock.acquire(timeout=self._LOCK_ACQUIRE_TIMEOUT):
             raise TimeoutError("Local socket lock alınamadı (updatedps)")
         try:
+            self._raise_if_closed()
             return self.local_device.updatedps(dp_ids)
         finally:
             self._local_socket_lock.release()
@@ -494,6 +502,7 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
         if not self._local_socket_lock.acquire(timeout=self._LOCK_ACQUIRE_TIMEOUT):
             raise TimeoutError("Local socket lock alınamadı (heartbeat)")
         try:
+            self._raise_if_closed()
             return self.local_device.heartbeat(nowait=False)
         finally:
             self._local_socket_lock.release()
@@ -505,14 +514,34 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
             # ponytail: a second write finishing clears the flag early, harmless
             # (writes are debounced per code); longer wait than the 4 s of the
             # background calls because this one must not be dropped.
-            if not self._local_socket_lock.acquire(timeout=10):
+            if not self._local_socket_lock.acquire(timeout=self._SET_VALUE_LOCK_WAIT):
                 raise TimeoutError(f"Local socket lock alınamadı (set_value dp {dp_id})")
             try:
+                self._raise_if_closed()
                 return self.local_device.set_value(dp_id, value)
             finally:
                 self._local_socket_lock.release()
         finally:
             self._write_pending.clear()
+
+    def _raise_if_closed(self) -> None:
+        """Called inside every locked wrapper: once the socket is closed, a
+        late executor job must not reconnect it (tinytuya reconnects a
+        persistent device on use)."""
+        if self._local_closed:
+            raise ConnectionError("Local connection closed")
+
+    def _local_close(self) -> None:
+        """Close the persistent socket under the socket lock, so no
+        receive()/set_value() is inside tinytuya while it closes."""
+        acquired = self._local_socket_lock.acquire(timeout=self._LOCK_ACQUIRE_TIMEOUT)
+        try:
+            self._local_closed = True
+            if self.local_device is not None:
+                self.local_device.close()
+        finally:
+            if acquired:
+                self._local_socket_lock.release()
 
     def cancel_background_tasks(self) -> None:
         """Cancel the listener/heartbeat/fallback-poll tasks, if running.
@@ -535,6 +564,80 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
         for task in (self._listener_task, self._heartbeat_task, self._fallback_poll_task):
             if task is not None and not task.done():
                 task.cancel()
+        # Debounced writes still waiting must not fire on a coordinator
+        # that has been unloaded or replaced (async_close_local flushes
+        # them first on a normal unload).
+        for _value, task in list(self._pending_commands.values()):
+            if not task.done():
+                task.cancel()
+        self._pending_commands.clear()
+
+    async def async_close_local(self) -> None:
+        """Shut down the local connection: send debounced writes still
+        waiting (so a change made just before a reload is not lost), stop
+        the background tasks and close the persistent socket. Safe in
+        cloud mode and when called more than once."""
+        # New writes are refused from here on (send_command returns False).
+        self._closing = True
+        if self.connection_type != "cloud" and getattr(self, "local_device", None):
+            in_flight = []
+            flushes = []
+            for code, (value, task) in list(self._pending_commands.items()):
+                if task.done():
+                    continue
+                if self._sending_codes.get(code) is task:
+                    # Already handed to the device: wait for it, don't resend.
+                    in_flight.append(task)
+                    continue
+                task.cancel()
+                dp_id = next((d for d, c in self.dp_mapping.items() if c == code), None)
+                if dp_id is None:
+                    _LOGGER.warning("Pending write %s = %s dropped on shutdown: unknown DP", code, value)
+                    continue
+                flushes.append(self._async_flush_write(code, dp_id, value))
+            if flushes or in_flight:
+                # One overall deadline: a flush may first wait up to
+                # _FLUSH_PREV_WAIT for an older write of its code, then
+                # set_value may wait up to 10 s for the socket lock.
+                futures = [asyncio.ensure_future(f) for f in flushes]
+                _done, pending = await asyncio.wait(
+                    futures + in_flight,
+                    timeout=self._FLUSH_PREV_WAIT + self._SET_VALUE_LOCK_WAIT + 2,
+                )
+                # Flushes still running past the deadline would only hit
+                # the closed socket; cancel them instead of orphaning them.
+                for fut in pending:
+                    if fut in futures:
+                        fut.cancel()
+        self.cancel_background_tasks()
+        if getattr(self, "local_device", None) is not None:
+            try:
+                await self.hass.async_add_executor_job(self._local_close)
+            except Exception:  # best effort; GC closes it otherwise
+                pass
+            self.local_device = None
+
+    _FLUSH_PREV_WAIT = 2
+    # How long _local_set_value waits for the socket lock.
+    _SET_VALUE_LOCK_WAIT = 10
+
+    async def _async_wait_previous_send(self, code: str, timeout: float = 12) -> None:
+        """Wait (by default bounded by set_value's own lock timeout) for a
+        write of this code that is already being handed to the device."""
+        prev = self._sending_codes.get(code)
+        if prev is not None and prev is not asyncio.current_task() and not prev.done():
+            await asyncio.wait({prev}, timeout=timeout)
+
+    async def _async_flush_write(self, code: str, dp_id: int, value: Any) -> None:
+        # Short wait at shutdown: the flush must still fit the deadline.
+        # Trade-off: if the older write is still blocked on the socket lock
+        # after this, both contend for it and either may land last.
+        await self._async_wait_previous_send(code, timeout=self._FLUSH_PREV_WAIT)
+        try:
+            await self.hass.async_add_executor_job(self._local_set_value, dp_id, value)
+            _LOGGER.info("Flushed pending write on shutdown: %s = %s", code, value)
+        except Exception as err:
+            _LOGGER.warning("Pending write %s = %s lost on shutdown: %s", code, value, err)
 
     async def _async_start_listener(self):
         """Start the background listener for instant updates.
@@ -1313,6 +1416,9 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
         cihazdan gelen doğru echo'yu (display_value ile eşleşen) "eski
         değer" sanıp geri çevirir.
         """
+        if self._closing:
+            _LOGGER.warning("Write %s = %s refused: connection is shutting down", code, value)
+            return False
         if display_value is None:
             display_value = value
         # HA'nın NumberEntity.async_set_native_value'su HER ZAMAN float
@@ -1428,10 +1534,13 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
                     return False
                
                 # Mevcut bekleyen task varsa iptal et
+                # (a write already being sent is left to finish: cancelling
+                # it cannot stop its executor thread)
                 if code in self._pending_commands:
                     task = self._pending_commands[code][1]
-                    task.cancel()
-                    _LOGGER.debug("Önceki debounce iptal edildi: %s", code)
+                    if self._sending_codes.get(code) is not task:
+                        task.cancel()
+                        _LOGGER.debug("Önceki debounce iptal edildi: %s", code)
                
                 # Son gönderilen değeri cache'e yaz — _resolve_cache_value
                 # bu DP'nin kendi read-conversion'ına göre value/display_value'
@@ -1457,6 +1566,15 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
                 # Yeni debounce task oluştur
                 async def delayed_send():
                     await asyncio.sleep(self._debounce_delay)
+                    # Keep writes to one code in order: an older write may
+                    # still be inside set_value (threading.Lock does not
+                    # wake waiters in arrival order).
+                    await self._async_wait_previous_send(code)
+                    self._sending_codes[code] = asyncio.current_task()
+                    # Waiting may have outlived the sent-value cache window;
+                    # restart it so the older write's echo does not
+                    # overwrite this value on screen.
+                    self._sent_value_cache[code] = (cache_value, time.time())
                     try:
                         result = await self.hass.async_add_executor_job(
                             self._local_set_value, dp_id, value
@@ -1468,7 +1586,13 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
                     except Exception as err:
                         _LOGGER.error("Debounce gönderme hatası %s = %s: %s", code, value, err)
                     finally:
-                        if code in self._pending_commands:
+                        # Only clear our own entry: a newer write for the
+                        # same code may already have replaced it.
+                        me = asyncio.current_task()
+                        if self._sending_codes.get(code) is me:
+                            del self._sending_codes[code]
+                        entry = self._pending_commands.get(code)
+                        if entry is not None and entry[1] is me:
                             del self._pending_commands[code]
                
                 task = self.hass.loop.create_task(delayed_send())
