@@ -1,6 +1,7 @@
 """Sensor platform for Tuya Heatpump."""
 from __future__ import annotations
 import logging
+import re
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -72,6 +73,10 @@ async def async_setup_entry(
         elif sensor_code == "total_energy":
             sensors.append(TuyaEnergySensor(coordinator, sensor_config))
             _LOGGER.info("Adding energy sensor: %s", sensor_config.get('name', sensor_code))
+        elif "formula" in sensor_config:
+            # Derived value computed from other sensors (e.g. water delta-T).
+            sensors.append(TuyaHeatpumpSensor(coordinator, sensor_code, sensor_config))
+            _LOGGER.info("Adding formula sensor: %s", sensor_config.get('name', sensor_code))
         else:
             _LOGGER.debug("Sensor %s not found in device data, skipping", sensor_code)
     
@@ -145,6 +150,9 @@ class TuyaHeatpumpSensor(SensorEntity):
         if self._sensor_code == "calculated_power":
             return self._calculate_power()
 
+        if "formula" in self._config:
+            return self._evaluate_formula()
+
         # Raw-field sensor: decode from the raw payload DP
         if "field_index" in self._config or "byte_offset" in self._config:
             raw_source = _resolve_raw_source(self.coordinator, self._config)
@@ -211,6 +219,39 @@ class TuyaHeatpumpSensor(SensorEntity):
             _LOGGER.warning("Conversion failed for %s: %s", self._sensor_code, err)
             return raw_value
 
+    def _evaluate_formula(self) -> float | None:
+        """Evaluate config["formula"] with other sensor codes as names.
+
+        Example: ``"Tout - Tin"``. Inputs come from
+        coordinator.converted_value (the same conversion the sensors
+        show). Any input that is missing makes the result None rather
+        than raising."""
+        formula = self._config["formula"]
+        names = self._config.get("formula_inputs")
+        if not names:
+            # Pull identifiers straight out of the expression.
+            names = [n for n in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", formula)
+                     if n not in ("abs", "min", "max", "round", "float", "int")]
+        namespace = {}
+        for name in names:
+            value = self.coordinator.converted_value(name)
+            if value is None:
+                return None
+            namespace[name] = value
+        try:
+            result = eval(
+                formula,
+                {"__builtins__": {"abs": abs, "min": min, "max": max, "round": round,
+                                  "float": float, "int": int}},
+                namespace,
+            )
+        except Exception as err:
+            _LOGGER.debug("Formula %r failed for %s: %s", formula, self._sensor_code, err)
+            return None
+        if isinstance(result, bool) or not isinstance(result, (int, float)):
+            return None
+        return round(float(result), self._config.get("precision", 1))
+
     def _calculate_power(self) -> float | None:
         """Güç hesaplama: P = V × I"""
         if not self.coordinator.data:
@@ -250,6 +291,9 @@ class TuyaHeatpumpSensor(SensorEntity):
         """Tuya DP ID ve Code bilgilerini attributes'a ekle."""
         attrs: dict[str, Any] = {}
 
+        if "formula" in self._config:
+            attrs["formula"] = self._config["formula"]
+
         if "field_index" in self._config or "byte_offset" in self._config:
             raw_source = _resolve_raw_source(self.coordinator, self._config)
             attrs["tuya_code"] = raw_source or "<unknown>"
@@ -270,7 +314,7 @@ class TuyaHeatpumpSensor(SensorEntity):
     @property
     def available(self) -> bool:
         """Return if entity is available."""
-        if self._sensor_code in ["calculated_power", "total_energy"]:
+        if self._sensor_code in ["calculated_power", "total_energy"] or "formula" in self._config:
             return self.coordinator.last_update_success
 
         if "field_index" in self._config or "byte_offset" in self._config:

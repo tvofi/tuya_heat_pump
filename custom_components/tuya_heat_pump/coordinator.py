@@ -1,6 +1,7 @@
 """DataUpdateCoordinator for Tuya Heatpump."""
 from __future__ import annotations
 import logging
+import re
 import time
 import hmac
 import hashlib
@@ -883,20 +884,35 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
         self._last_mqtt_trigger_refresh = now
         await self.async_request_refresh()
 
-    def _find_conversion_expr(self, code: str) -> str | None:
-        """This code's own read-side `conversion` expression, looked up
-        across every (non-raw) entity-type dict in this model's mapping.
-        None if not found (raw-field entries, unknown codes, or a DP with
-        no explicit conversion)."""
+    def _find_conversion_expr(self, code: str, field: str = 'conversion') -> str | None:
+        """This code's own read-side `conversion` (or write-side
+        `api_conversion`) expression, looked up across every (non-raw)
+        entity-type dict in this model's mapping. None if not found
+        (raw-field entries, unknown codes, or a DP with no such
+        expression)."""
         if not self.model_mapping:
             return None
         for entity_type in ('sensors', 'binary_sensors', 'switches', 'numbers', 'selects', 'texts'):
-            for key, cfg in self.model_mapping.get(entity_type, {}).items():
+            for key, cfg in (self.model_mapping.get(entity_type) or {}).items():
                 if 'field_index' in cfg:
                     continue
-                if cfg.get('code', key) == code:
-                    return cfg.get('conversion')
+                if cfg.get('code', key) != code:
+                    continue
+                # A read-only sensor may share the code of the writable
+                # number; look past entries that lack the field.
+                if field in cfg:
+                    return cfg[field]
         return None
+
+    _DOWNSCALE_RE = re.compile(r"^\s*value\s*/\s*[\d.]+\s*$")
+
+    def _is_write_downscale(self, code: str) -> bool:
+        """True when this DP's api_conversion is a plain division
+        ("value / 10"). Decided from the model file rather than from the
+        size of the result, so a unit conversion such as °C -> °F is never
+        mistaken for one."""
+        expr = self._find_conversion_expr(code, 'api_conversion')
+        return bool(expr and self._DOWNSCALE_RE.match(expr))
 
     def _resolve_cache_value(self, code: str, value: Any, display_value: Any) -> Any:
         """What to actually cache (in _sent_value_cache and self.data) right
@@ -1325,14 +1341,17 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
         # tek noktadan normalize ediyoruz ki her code/model için ayrı ayrı
         # "int(value)" yazmaya gerek kalmasın.
         #
-        # SADECE hiç scale conversion uygulanmamışsa (value == display_value)
-        # kırpıyoruz — asimetrik scale'li DP'lerde (bkz. issue #53) 10'un
-        # katı bir girdi (örn. 40 → api_value 4.0) burada normal bir tam
-        # sayıya kırpılırsa cihaz ondalık noktasız değeri farklı yorumluyor
-        # (kendi gerçek minimumuna clamp ediyor) — sadece 10'un katı OLMAYAN
-        # girdilerde sorun görünmüyordu, bu yüzden ilk bakışta cihaza özgü
-        # sanılmıştı.
-        if isinstance(value, float) and value.is_integer() and value == display_value:
+        # İSTİSNA: yazma tarafında BÖLEN scale (api_conversion "value / 10",
+        # bkz. issue #53) — orada 10'un katı bir girdi (örn. 40 → api_value
+        # 4.0) tam sayıya kırpılırsa cihaz ondalık noktasız değeri farklı
+        # yorumluyor. Bu yüzden sadece düz "value / N" için float korunur;
+        # çarpan scale ("value * 10") ve scale'siz yazımlar yine int'e
+        # normalize edilir (issue #80).
+        if (
+            isinstance(value, float)
+            and value.is_integer()
+            and not (value != display_value and self._is_write_downscale(code))
+        ):
             value = int(value)
         try:
             if self.connection_type == "cloud":
@@ -1745,6 +1764,32 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
             "code": code,
             "dp_id": dp_id,
         }
+
+    def converted_value(self, code: str):
+        """Converted (read-side `conversion` applied) numeric value of a
+        model sensor, or the raw value of any other DP code; None when
+        unknown or not numeric. Boolean DPs read as 0/1.
+
+        Formula sensors read their inputs here, so scaled values go
+        through the same conversion as the sensor entities show."""
+        if not self.data:
+            return None
+        config = ((self.model_mapping or {}).get("sensors") or {}).get(code) or {}
+        lookup = config.get("code", code)
+        if lookup not in self.data:
+            return None
+        raw_value = (self.data[lookup] or {}).get("value")
+        if isinstance(raw_value, bool):
+            raw_value = int(raw_value)
+        elif not isinstance(raw_value, (int, float)):
+            return None
+        try:
+            result = Conversion(config.get("conversion", "value")).convert(raw_value)
+        except Exception:
+            return None
+        if isinstance(result, bool) or not isinstance(result, (int, float)):
+            return None
+        return result
 
     @property
     def extra_tuya_info(self) -> dict:
