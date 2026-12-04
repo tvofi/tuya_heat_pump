@@ -144,6 +144,23 @@ class TuyaHeatpumpSensor(SensorEntity):
         """Return device info."""
         return self.coordinator.device_info
 
+    def _apply_offset(self, value):
+        """Apply the user calibration offset to a numeric temperature reading.
+
+        Only temperature sensors are affected; other values pass through
+        untouched, and with no offset set the value is returned unchanged.
+        """
+        if self._attr_device_class != "temperature":
+            return value
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return value
+        offset = self.coordinator.get_sensor_offset(self._sensor_code)
+        if not offset:
+            return value
+        # Round far enough out to keep the sensor's own precision while
+        # removing binary float noise from `value + offset`.
+        return round(value + offset, 6)
+
     @property
     def native_value(self) -> str | None:
         """Return the state of the sensor."""
@@ -151,7 +168,7 @@ class TuyaHeatpumpSensor(SensorEntity):
             return self._calculate_power()
 
         if "formula" in self._config:
-            return self._evaluate_formula()
+            return self._apply_offset(self._evaluate_formula())
 
         # Raw-field sensor: decode from the raw payload DP
         if "field_index" in self._config or "byte_offset" in self._config:
@@ -202,7 +219,7 @@ class TuyaHeatpumpSensor(SensorEntity):
             value_map = self._config.get('value_map')
             if value_map is not None:
                 return value_map.get(result, self._config.get('value_map_default'))
-            return float(result) if isinstance(result, (int, float)) else result
+            return self._apply_offset(float(result)) if isinstance(result, (int, float)) else result
 
         lookup_code = self._lookup_code()
         if not self.coordinator.data or lookup_code not in self.coordinator.data:
@@ -214,7 +231,7 @@ class TuyaHeatpumpSensor(SensorEntity):
         try:
             result = conversion.convert(raw_value)
             result = float(result) if isinstance(result, (int, float)) else result
-            return self._filter_drops(result)
+            return self._apply_offset(self._filter_drops(result))
         except Exception as err:
             _LOGGER.warning("Conversion failed for %s: %s", self._sensor_code, err)
             return raw_value

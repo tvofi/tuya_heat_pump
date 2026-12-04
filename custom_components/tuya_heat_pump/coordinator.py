@@ -154,6 +154,10 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
         # per dp_id and writes are infrequent enough that the extra
         # serialization has no practical cost.
         self._raw_write_lock = asyncio.Lock()
+        # Temperature sensor calibration offsets (Home Assistant side),
+        # keyed by the sensor's model dict key. Written by the calibration
+        # Number entities, read by the sensors and converted_value().
+        self._sensor_offsets: dict[str, float] = {}
         self._listener_task = None
         self._heartbeat_task = None
         self._fallback_poll_task = None
@@ -1789,7 +1793,28 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
             return None
         if isinstance(result, bool) or not isinstance(result, (int, float)):
             return None
+        # A calibration on an input sensor must carry into derived formula
+        # values (e.g. water_delta_t = Tout - Tin).
+        offset = self.get_sensor_offset(code)
+        if offset:
+            result = round(result + offset, 6)
         return result
+
+    def get_sensor_offset(self, sensor_code: str) -> float | None:
+        """User calibration offset for a temperature sensor, or None."""
+        return self._sensor_offsets.get(sensor_code)
+
+    def set_sensor_offset(self, sensor_code: str, offset: float | None) -> None:
+        """Store (or clear) a temperature sensor's calibration offset.
+
+        Re-renders the listeners so the affected sensor reflects the new
+        offset immediately instead of waiting for the next poll.
+        """
+        if offset is None:
+            self._sensor_offsets.pop(sensor_code, None)
+        else:
+            self._sensor_offsets[sensor_code] = offset
+        self.async_update_listeners()
 
     @property
     def extra_tuya_info(self) -> dict:

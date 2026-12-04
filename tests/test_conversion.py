@@ -25,6 +25,8 @@ def mk(mapping, data=None):
     c.model_mapping = mapping
     c.data = data or {}
     c._pending_commands = {}
+    c._sensor_offsets = {}
+    c.async_update_listeners = lambda: None
     return c
 
 
@@ -116,3 +118,37 @@ def test_formula_sensor():
     s._config = {"formula": "__import__('os')"}   # no builtins available
     c.data = _data(Tout=350, Tin=300)
     assert s._evaluate_formula() is None
+
+
+def test_converted_value_applies_offset():
+    c = mk({"sensors": {"Tout": {"conversion": "value / 10",
+                                 "device_class": "temperature"}}},
+           _data(Tout=300))
+    assert c.converted_value("Tout") == 30.0
+    c.set_sensor_offset("Tout", 0.5)
+    assert c.get_sensor_offset("Tout") == 0.5
+    assert c.converted_value("Tout") == 30.5
+    c.set_sensor_offset("Tout", None)             # cleared: back to normal
+    assert c.get_sensor_offset("Tout") is None
+    assert c.converted_value("Tout") == 30.0
+
+
+def test_sensor_applies_offset_to_temperature_only():
+    cfg_t = {"conversion": "value / 10", "device_class": "temperature"}
+    cfg_p = {"conversion": "value / 10", "device_class": "power"}
+    c = mk({"sensors": {"Tout": cfg_t, "POWER": cfg_p}},
+           _data(Tout=251, POWER=251))
+    c.set_sensor_offset("Tout", 0.1)
+    c.set_sensor_offset("POWER", 0.1)             # ignored: not a temperature
+
+    def sensor(code, cfg):
+        s = sensor_mod.TuyaHeatpumpSensor.__new__(sensor_mod.TuyaHeatpumpSensor)
+        s.coordinator, s._sensor_code, s._config = c, code, cfg
+        s._attr_device_class = cfg["device_class"]
+        s._last_good, s._low_streak = None, 0
+        return s
+
+    assert sensor("Tout", cfg_t).native_value == 25.2   # 25.1 + 0.1, no float noise
+    assert sensor("POWER", cfg_p).native_value == 25.1
+    c.set_sensor_offset("Tout", 0.0)
+    assert sensor("Tout", cfg_t).native_value == 25.1   # zero offset: unchanged
