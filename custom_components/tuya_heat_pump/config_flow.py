@@ -42,6 +42,7 @@ from .const import (
     CONF_CLIMATE_MIN_TEMP,
     CONF_CLIMATE_MAX_TEMP,
     CONF_OFFLINE_TIMEOUT,
+    CONF_DEFROST_ENTITY,
     DEFAULT_CLIMATE_TOLERANCE,
     DEFAULT_CLIMATE_MIN_CYCLE_MINUTES,
     DEFAULT_CLIMATE_MIN_TEMP,
@@ -624,10 +625,38 @@ class TuyaHeatpumpOptionsFlow(config_entries.OptionsFlow):
         re-asks about the other (previously connection settings silently
         chained into climate questions every time, and saving local
         connection details could wipe out already-saved climate options)."""
-        menu = ["connection_options", "climate_options"]
+        menu = ["connection_options", "climate_options", "defrost_options"]
         if self.connection_type == "cloud":
             menu.append("switch_to_local")
         return self.async_show_menu(step_id="init", menu_options=menu)
+
+    async def async_step_defrost_options(self, user_input=None):
+        """Optional defrost entity: a binary_sensor reporting the unit's
+        real defrost state (e.g. a Modbus or ESPHome sensor on its running
+        mode). When set it replaces the model's defrost heuristic for the
+        Defrost sensor and the formulas that read DEFROST; cleared, the
+        heuristic is back. Other options are kept."""
+        if user_input is not None:
+            data = {**self._config_entry.options}
+            data.pop(CONF_DEFROST_ENTITY, None)
+            if user_input.get(CONF_DEFROST_ENTITY):
+                data[CONF_DEFROST_ENTITY] = user_input[CONF_DEFROST_ENTITY]
+            return self.async_create_entry(title="", data=data)
+
+        current = self._config_entry.options.get(CONF_DEFROST_ENTITY)
+        return self.async_show_form(
+            step_id="defrost_options",
+            data_schema=vol.Schema(
+                {
+                    vol.Optional(
+                        CONF_DEFROST_ENTITY,
+                        description={"suggested_value": current} if current else None,
+                    ): selector.EntitySelector(
+                        selector.EntitySelectorConfig(domain="binary_sensor")
+                    ),
+                }
+            ),
+        )
 
     async def async_step_switch_to_local(self, user_input=None):
         """Turn this (cloud) device into a local one WITHOUT touching the

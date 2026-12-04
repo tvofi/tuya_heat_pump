@@ -64,6 +64,7 @@ async def async_load_model_mapping(hass: HomeAssistant, model_id: str = None) ->
                 "numbers": getattr(model_module, "NUMBER_TYPES", {}),
                 "selects": getattr(model_module, "SELECT_TYPES", {}),
                 "texts": getattr(model_module, "TEXT_TYPES", {}),
+                "defrost_detection": getattr(model_module, "DEFROST_DETECTION", None),
                 "climate_hints": getattr(model_module, "CLIMATE_HINTS", {}),
                 # False: bu model saniyede bir olcum yayan (konuskan) bir cihaz;
                 # MQTT aboneligi Tuya mesaj kotasini hizla tuketir (bkz. const.py).
@@ -154,6 +155,7 @@ def load_model_mapping(model_id: str = None) -> Dict[str, Any]:
                     "numbers": getattr(_default_module, "NUMBER_TYPES", {}),
                     "selects": getattr(_default_module, "SELECT_TYPES", {}),
                     "texts": getattr(_default_module, "TEXT_TYPES", {}),
+                    "defrost_detection": getattr(_default_module, "DEFROST_DETECTION", None),
                     "climate_hints": getattr(_default_module, "CLIMATE_HINTS", {}),
                     "mqtt_push": getattr(_default_module, "MQTT_PUSH", True),
                     "model_id": model_id,
@@ -178,6 +180,7 @@ def load_model_mapping(model_id: str = None) -> Dict[str, Any]:
                 "numbers": getattr(module, "NUMBER_TYPES", {}),
                 "selects": getattr(module, "SELECT_TYPES", {}),
                 "texts": getattr(module, "TEXT_TYPES", {}),
+                "defrost_detection": getattr(module, "DEFROST_DETECTION", None),
                 "climate_hints": getattr(module, "CLIMATE_HINTS", {}),
                 "model_id": model_id,
                 "model_name": getattr(module, "MODEL_NAME", f"Model {model_id}")
@@ -198,6 +201,7 @@ def load_model_mapping(model_id: str = None) -> Dict[str, Any]:
                     "numbers": getattr(module, "NUMBER_TYPES", {}),
                     "selects": getattr(module, "SELECT_TYPES", {}),
                     "texts": getattr(module, "TEXT_TYPES", {}),
+                    "defrost_detection": getattr(module, "DEFROST_DETECTION", None),
                     "climate_hints": getattr(module, "CLIMATE_HINTS", {}),
                     "model_id": model_id,
                     "model_name": getattr(module, "MODEL_NAME", f"Model {model_id}")

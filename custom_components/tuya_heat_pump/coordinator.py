@@ -52,11 +52,18 @@ from .const import (
     CONF_MQTT_ALLOW_CHATTY,
     CONF_MQTT_DISABLED_CHATTY,
     CONF_CACHED_DEVICE_NAME,
+    CONF_DEFROST_ENTITY,
 )
 import tinytuya
 from .model_loader import load_model_mapping, async_load_model_mapping
 from .raw_codec import encode_raw_field
 from .conversion import Conversion
+from .defrost import (
+    SOURCE_ENTITY,
+    SOURCE_HEURISTIC,
+    DefrostDetector,
+    external_state,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -121,6 +128,13 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
         self.model_id = None
         self.model_mapping = None
         self.dp_mapping = {}
+        # Defrost state (defrost.py). An entity chosen in the options
+        # overrides the model's heuristic; the detector is built lazily
+        # from model_mapping["defrost_detection"] once the model is known.
+        self.defrost_entity_id: str | None = (
+            config_entry.options.get(CONF_DEFROST_ENTITY) or None
+        )
+        self._defrost_detector: DefrostDetector | None = None
         # --- MQTT (tuya_sharing) — tamamen opsiyonel, bkz. sharing_mqtt.py.
         # CONF_USER_CODE config_entry.data'da yoksa (mevcut tüm entry'ler
         # için durum bu) aşağıdakiler hiç kullanılmaz, davranış hiç
@@ -1790,6 +1804,85 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
         if isinstance(result, bool) or not isinstance(result, (int, float)):
             return None
         return result
+
+    # ============================================================================
+    # DEFROST
+    # ============================================================================
+
+    @property
+    def defrost_supported(self) -> bool:
+        """True when there is any defrost source: an option entity, or a
+        DEFROST_DETECTION dict in the model file."""
+        return bool(
+            getattr(self, "defrost_entity_id", None)
+            or (getattr(self, "model_mapping", None) or {}).get("defrost_detection")
+        )
+
+    @property
+    def defrost_source(self) -> str | None:
+        if getattr(self, "defrost_entity_id", None):
+            return SOURCE_ENTITY
+        if (getattr(self, "model_mapping", None) or {}).get("defrost_detection"):
+            return SOURCE_HEURISTIC
+        return None
+
+    def _defrost_detector_for_model(self) -> DefrostDetector | None:
+        config = (getattr(self, "model_mapping", None) or {}).get("defrost_detection")
+        if not config:
+            return None
+        detector = getattr(self, "_defrost_detector", None)
+        if detector is None:
+            detector = DefrostDetector(config)
+            self._defrost_detector = detector
+        return detector
+
+    def _defrost_read(self, code: str):
+        """Detector input: the converted value, or the raw value of an
+        enum DP such as the operation mode (converted_value is numeric
+        only)."""
+        value = self.converted_value(code)
+        if value is None:
+            raw = ((self.data or {}).get(code) or {}).get("value")
+            if isinstance(raw, str):
+                return raw
+        return value
+
+    def _update_defrost(self, now: float | None = None) -> None:
+        """Feed the heuristic one coordinator update (no-op without one)."""
+        if getattr(self, "defrost_entity_id", None):
+            return
+        detector = self._defrost_detector_for_model()
+        if detector is None:
+            return
+        detector.update(self._defrost_read, time.monotonic() if now is None else now)
+
+    @property
+    def defrost_active(self) -> bool | None:
+        """Whether the unit is defrosting: the option entity's state when
+        one is set, the heuristic otherwise; None when unknown."""
+        entity_id = getattr(self, "defrost_entity_id", None)
+        if entity_id:
+            hass = getattr(self, "hass", None)
+            states = getattr(hass, "states", None)
+            return external_state(states.get(entity_id) if states else None)
+        detector = getattr(self, "_defrost_detector", None)
+        return detector.active if detector is not None else None
+
+    @property
+    def defrost_confirmed(self) -> bool | None:
+        detector = getattr(self, "_defrost_detector", None)
+        if getattr(self, "defrost_entity_id", None) or detector is None:
+            return None
+        return detector.confirmed
+
+    def async_update_listeners(self) -> None:
+        """Advance the defrost heuristic on every data change, before the
+        entities render, so they all see the same state."""
+        try:
+            self._update_defrost()
+        except Exception as err:  # never let the heuristic break updates
+            _LOGGER.debug("Defrost heuristic failed: %s", err)
+        super().async_update_listeners()
 
     @property
     def extra_tuya_info(self) -> dict:

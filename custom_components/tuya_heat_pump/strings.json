@@ -108,7 +108,18 @@
                 "menu_options": {
                     "connection_options": "Connection Settings",
                     "climate_options": "Climate (Thermostat) Card",
+                    "defrost_options": "Defrost Signal (optional)",
                     "switch_to_local": "Switch to Local (no cloud)"
+                }
+            },
+            "defrost_options": {
+                "title": "Optional: Defrost Signal",
+                "description": "Pick a binary sensor that reports when the heat pump is defrosting, for example a binary sensor from a Modbus or ESPHome integration reading the unit's running mode. When set, it replaces the built-in defrost estimate for the Defrost sensor and for any estimate that uses the defrost state. Leave empty to use the built-in estimate (where the model has one).",
+                "data": {
+                    "defrost_entity": "Defrost entity"
+                },
+                "data_description": {
+                    "defrost_entity": "Any binary_sensor: on = defrosting, off = not defrosting. Clear it to go back to the built-in estimate."
                 }
             },
             "cloud_options": {

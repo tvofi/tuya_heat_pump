@@ -21,6 +21,11 @@ from .raw_codec import watch_pending_raw_entities
 
 _LOGGER = logging.getLogger(__name__)
 
+# Reserved formula input: 1/0 from the coordinator's defrost state (the
+# option entity, else the model's heuristic; see defrost.py), None while
+# unknown.
+DEFROST_FORMULA_INPUT = "DEFROST"
+
 async def async_setup_entry(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
@@ -234,7 +239,11 @@ class TuyaHeatpumpSensor(SensorEntity):
                      if n not in ("abs", "min", "max", "round", "float", "int")]
         namespace = {}
         for name in names:
-            value = self.coordinator.converted_value(name)
+            if name == DEFROST_FORMULA_INPUT:
+                state = self.coordinator.defrost_active
+                value = None if state is None else int(state)
+            else:
+                value = self.coordinator.converted_value(name)
             if value is None:
                 return None
             namespace[name] = value

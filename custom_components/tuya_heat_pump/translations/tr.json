@@ -106,9 +106,20 @@
                 "menu_options": {
                     "connection_options": "Bağlantı Ayarları",
                     "climate_options": "Termostat (Climate) Kartı",
+                    "defrost_options": "Defrost Sinyali (isteğe bağlı)",
                     "switch_to_local": "Yerele geç (bulutsuz)"
                 },
                 "title": "Tuya Isı Pompası Yapılandırması"
+            },
+            "defrost_options": {
+                "title": "İsteğe bağlı: Defrost Sinyali",
+                "description": "Isı pompasının defrost yaptığını bildiren bir binary sensor seçin; örneğin birimin çalışma modunu okuyan bir Modbus veya ESPHome entegrasyonu sensörü. Seçildiğinde Defrost sensöründe ve defrost durumunu kullanan tahminlerde yerleşik defrost tahmininin yerini alır. Yerleşik tahmini kullanmak için boş bırakın (modelde varsa).",
+                "data": {
+                    "defrost_entity": "Defrost varlığı"
+                },
+                "data_description": {
+                    "defrost_entity": "Herhangi bir binary_sensor: açık = defrost yapıyor, kapalı = yapmıyor. Yerleşik tahmine dönmek için temizleyin."
+                }
             },
             "cloud_options": {
                 "data": {
