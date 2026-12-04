@@ -25,6 +25,14 @@
                     "user_code": "Found in the Tuya app under Me → Settings → Account and Security → User Code. If provided, you'll be asked to scan a QR code after this step to try instant (MQTT push) updates. Note: how well this works varies by device — some devices get everything instantly, others are limited by Tuya's own restrictions (in that case the integration automatically keeps using regular polling instead, nothing breaks)."
                 }
             },
+            "reauth_confirm": {
+                "title": "Tuya credentials rejected",
+                "description": "Tuya rejected the saved Access ID / Access Key (or the request was refused for this account or IP). Enter your Tuya IoT Platform credentials again.",
+                "data": {
+                    "access_id": "Access ID",
+                    "access_key": "Access Key"
+                }
+            },
             "local_manual": {
                 "title": "Local Device Setup (no cloud)",
                 "description": "Enter the device details. Nothing is sent to the Tuya cloud.\n\nThe device must be on the same network as Home Assistant. You can find the device ID and local key in the Tuya IoT Platform or with the tuya-qr / tinytuya tools.\n\nPick the model that matches your device. If you are not sure, choose the default heat pump model.",
@@ -97,6 +105,7 @@
             "same_mode_values": "Heat and cool must use two different values."
         },
         "abort": {
+            "reauth_successful": "Credentials updated.",
             "already_configured": "Device is already configured"
         }
     },

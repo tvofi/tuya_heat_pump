@@ -1612,6 +1612,14 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
                 self._apply_sent_cache(data)
                 return data
                
+            except ConfigEntryAuthFailed:
+                # _get_token raises this when the token endpoint rejects the
+                # credentials (HTTP != 200 or success=false) — e.g. Tuya
+                # refusing the account/IP. Folding it into UpdateFailed
+                # silently marks every entity unavailable and the poll just
+                # keeps retrying; letting it propagate starts HA's reauth
+                # flow so the user actually sees why the data is gone.
+                raise
             except Exception as err:
                 self.cloud_reachable = False
                 _LOGGER.info("Cloud request failed (%s) — device online status unchanged", err)

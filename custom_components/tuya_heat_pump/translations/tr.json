@@ -24,6 +24,14 @@
                 "description": "Tuya IoT Platform bilgilerinizi girin ve bağlantı türünü seçin\n\n• Cloud: Çoğu kullanıcı için önerilir, internet üzerinden çalışır\n• Local: Daha hızlı, API limiti yok, cihaz yerel ağda olmalı\n\nMQTT (anlık güncelleme, opsiyonel) için: Tuya uygulamanızda Profil → Ayarlar → Hesap ve Güvenlik → User Code yoluyla kodu bulup aşağıya girin. Bu özelliğin faydası cihazdan cihaza değişir — bazı cihazlarda tüm veriler anlık gelir, bazılarında Tuya'nın kendi kısıtlaması yüzünden sınırlı kalır (böyle durumda entegrasyon otomatik olarak periyodik sorgulamaya devam eder). Boş bırakırsanız bu adım tamamen atlanır — geri kalan her şey aynen çalışır.",
                 "title": "Tuya Isı Pompası Kurulumu"
             },
+            "reauth_confirm": {
+                "title": "Tuya kimlik bilgileri reddedildi",
+                "description": "Tuya kayıtlı Access ID / Access Key bilgilerini reddetti (ya da bu hesap veya IP için istek reddedildi). Tuya IoT Platform kimlik bilgilerinizi tekrar girin.",
+                "data": {
+                    "access_id": "Access ID",
+                    "access_key": "Access Key"
+                }
+            },
             "local_manual": {
                 "title": "Yerel Cihaz Kurulumu (bulut yok)",
                 "description": "Cihaz bilgilerini girin. Tuya bulutuna hiçbir şey gönderilmez.\n\nCihaz Home Assistant ile aynı ağda olmalıdır. Cihaz kimliğini ve local key'i Tuya IoT Platform'da ya da tuya-qr / tinytuya araçlarıyla bulabilirsiniz.\n\nCihazınıza uyan modeli seçin. Emin değilseniz varsayılan ısı pompası modelini seçin.",
@@ -96,6 +104,7 @@
             "same_mode_values": "Isıtma ve soğutma için iki farklı değer seçilmeli."
         },
         "abort": {
+            "reauth_successful": "Kimlik bilgileri güncellendi.",
             "already_configured": "⚠️ Bu cihaz zaten eklenmiş! Lütfen Ayarlar > Cihazlar ve Servisler'den kontrol edin."
         }
     },

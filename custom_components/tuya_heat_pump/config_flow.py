@@ -17,6 +17,8 @@ from .const import (
     CONF_CACHED_DEVICE_NAME,
     CONF_ACCESS_ID,
     CONF_ACCESS_KEY,
+    CONF_CACHED_ACCESS_TOKEN,
+    CONF_CACHED_TOKEN_EXPIRES_AT,
     CONF_DEVICE_ID,
     CONF_REGION,
     CONF_SCAN_INTERVAL,
@@ -1229,6 +1231,58 @@ class TuyaHeatpumpConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="climate_mode_values",
             data_schema=_climate_mode_values_schema(select_cfg, current=current),
+            errors=errors,
+        )
+
+    async def async_step_reauth(self, entry_data: dict[str, any]) -> FlowResult:
+        """Started by Home Assistant when the Tuya cloud rejects the credentials."""
+        self._reauth_entry = self.hass.config_entries.async_get_entry(
+            self.context["entry_id"]
+        )
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, any] | None = None
+    ) -> FlowResult:
+        """Ask for new Tuya IoT Platform credentials and check them."""
+        entry = self._reauth_entry
+        errors = {}
+
+        if user_input is not None:
+            # Drop the cached token: it belongs to the old credentials and
+            # would make validate_input skip the token request.
+            data = {
+                k: v for k, v in entry.data.items()
+                if k not in (CONF_CACHED_ACCESS_TOKEN, CONF_CACHED_TOKEN_EXPIRES_AT)
+            }
+            data.update(user_input)
+            try:
+                await validate_input(self.hass, data, "cloud")
+            except CannotConnect:
+                errors["base"] = "cannot_connect"
+            except InvalidAuth:
+                errors["base"] = "invalid_auth"
+            except Exception:
+                _LOGGER.exception("Unexpected exception during reauth")
+                errors["base"] = "unknown"
+            else:
+                # The update listener (see __init__.py) reloads the entry
+                # when its data changes.
+                if not self.hass.config_entries.async_update_entry(entry, data=data):
+                    await self.hass.config_entries.async_reload(entry.entry_id)
+                return self.async_abort(reason="reauth_successful")
+
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_ACCESS_ID,
+                        default=(user_input or entry.data).get(CONF_ACCESS_ID, ""),
+                    ): str,
+                    vol.Required(CONF_ACCESS_KEY): str,
+                }
+            ),
             errors=errors,
         )
 
