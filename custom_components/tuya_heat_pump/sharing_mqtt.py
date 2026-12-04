@@ -395,11 +395,22 @@ class SharingMQTT:
         self._connected = False
         if self._health_check_task:
             self._health_check_task.cancel()
-        self._coordinator._mqtt_cancel_safety_poll()
+        coordinator = getattr(self, "_coordinator", None)
+        if coordinator is not None:
+            coordinator._mqtt_cancel_safety_poll()
         await self._stop_mq()
 
+    async def _abort_if_stopped(self) -> bool:
+        """After an executor step of async_start: if async_stop ran in the
+        meantime, stop whatever the step brought up and give up."""
+        if not self._stopped:
+            return False
+        await self._stop_mq()
+        return True
+
     async def _stop_mq(self) -> None:
-        mq = getattr(self._manager, "mq", None) if self._manager else None
+        manager = getattr(self, "_manager", None)
+        mq = getattr(manager, "mq", None) if manager else None
         stop = getattr(mq, "stop", None) if mq else None
         if callable(stop):
             try:

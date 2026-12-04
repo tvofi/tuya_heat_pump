@@ -23,6 +23,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from .const import (
     CONF_CACHED_MODEL_ID,
     CONF_CACHED_MODEL_DEVICE_ID,
+    CONF_CACHED_DEVICE_NAME,
     DOMAIN,
     DEFAULT_SCAN_INTERVAL,
     CONF_SCAN_INTERVAL,
@@ -588,6 +589,19 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
         finally:
             self._local_socket_lock.release()
 
+    @staticmethod
+    def _describe_local_failure(status) -> str:
+        """Short description of a status() result that carried no 'dps'."""
+        if not status:
+            return "empty response"
+        if isinstance(status, dict):
+            err = status.get("Err")
+            msg = status.get("Error")
+            if err or msg:
+                return f"Err {err}: {msg}"
+            return "keys: " + ", ".join(sorted(str(k) for k in status))[:120]
+        return type(status).__name__
+
     def _local_receive(self):
         """Locked wrapper around local_device.receive()."""
         if self._write_pending.is_set():
@@ -806,7 +820,11 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
             except Exception as err:
                 consecutive_errors += 1
                 backoff = min(5.0 * consecutive_errors, 30.0)
-                _LOGGER.warning(
+                # A single failure (e.g. a lock-acquire timeout on a busy
+                # device) usually recovers on the next retry: debug only for
+                # the first failure in a streak, warning from the second on.
+                log = _LOGGER.warning if consecutive_errors > 1 else _LOGGER.debug
+                log(
                     "Local instant-update listener hit an error (%s) — "
                     "retrying in %.0fs (consecutive failures: %d)",
                     err, backoff, consecutive_errors,
@@ -985,8 +1003,9 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
             self.hass.async_create_task(self.async_request_refresh())
 
     def _mqtt_cancel_safety_poll(self) -> None:
-        if self._mqtt_safety_unsub is not None:
-            self._mqtt_safety_unsub()
+        unsub = getattr(self, "_mqtt_safety_unsub", None)
+        if unsub is not None:
+            unsub()
             self._mqtt_safety_unsub = None
 
     # ------------------------------------------------------------------
@@ -1228,6 +1247,9 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
       
         return signature
 
+    def _has_cloud_credentials(self) -> bool:
+        return bool(self.access_id and self.access_key and self.api_endpoint)
+
     async def _get_token(self) -> bool:
         """Get access token from Tuya API - hem cloud hem local için kullanılır."""
         import time as _time
@@ -1235,6 +1257,15 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
             _LOGGER.debug("Token hâlâ geçerli (%.0f sn kaldı), yeniden alınmıyor",
                           self._token_expires_at - _time.time())
             return True
+
+        # A device set up as "Local (manual)" has no cloud credentials at all;
+        # without this check the signing code fails with a cryptic
+        # "NoneType + str" error.
+        if not self._has_cloud_credentials():
+            raise UpdateFailed(
+                "No cloud credentials (Access ID / Access Key / region) are "
+                "saved for this device, so the Tuya cloud cannot be used"
+            )
 
         try:
             t = str(int(time.time() * 1000))
@@ -1299,6 +1330,39 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
     # CİHAZ BİLGİSİ
     # ============================================================================
 
+    def _known_device_name(self) -> str | None:
+        """The device name we already know without asking the cloud: the copy
+        saved in the entry, else the name Home Assistant's device registry has
+        from earlier cloud runs. Entity unique_ids are built from the name, so
+        falling back to a generic one would create duplicate entities."""
+        name = self.config_entry.data.get(CONF_CACHED_DEVICE_NAME)
+        if name:
+            return name
+        try:
+            from homeassistant.helpers import device_registry as dr
+
+            device = dr.async_get(self.hass).async_get_device(
+                identifiers={(DOMAIN, self.device_id)}
+            )
+            if device is not None and device.name:
+                return device.name
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    def _apply_known_device_name(self) -> None:
+        name = self._known_device_name()
+        if not name:
+            return
+        self.device_name = name
+        self.device_info = DeviceInfo(
+            identifiers={(DOMAIN, self.device_id)},
+            name=name,
+            manufacturer=DEFAULT_MANUFACTURER,
+            model=DEFAULT_MODEL,
+        )
+        _LOGGER.info("Cloud did not answer; keeping the known device name: %s", name)
+
     async def get_device_info(self) -> dict:
         """Get device information."""
         if self.connection_type == "cloud":
@@ -1335,6 +1399,13 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
                     device_data = result['result']
                     self.device_name = device_data.get('name', DEFAULT_NAME)
                     product_name = device_data.get('product_name', DEFAULT_MODEL)
+                    # Entity unique_ids are derived from this name, so keep a
+                    # copy for local mode (no cloud there).
+                    if (
+                        device_data.get('name')
+                        and self.config_entry.data.get(CONF_CACHED_DEVICE_NAME) != self.device_name
+                    ):
+                        self._persist_entry_data(**{CONF_CACHED_DEVICE_NAME: self.device_name})
                   
                     _LOGGER.info("Device name set to: %s", self.device_name)
                   
@@ -1347,13 +1418,20 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
                     return device_data
                 else:
                     _LOGGER.warning("Failed to get device info, using default name: %s", DEFAULT_NAME)
+                    self._apply_known_device_name()
                     return {}
                   
             except Exception as err:
                 _LOGGER.error("Error getting device info: %s", str(err))
+                self._apply_known_device_name()
                 return {}
         else:
-            self.device_name = f"Tuya Heat Pump (Local) {self.device_id[-6:]}"
+            # Keep the exact cloud name when we know it: entity unique_ids
+            # are built from it, so a different name would create duplicates.
+            self.device_name = (
+                self._known_device_name()
+                or f"Tuya Heat Pump (Local) {self.device_id[-6:]}"
+            )
             self.device_info = DeviceInfo(
                 identifiers={(DOMAIN, self.device_id)},
                 name=self.device_name,
@@ -1391,6 +1469,18 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
             self._build_dp_mapping()
             return {}
         # ────────────────────────────────────────────────────────────────────────
+
+        if not self._has_cloud_credentials():
+            _LOGGER.warning(
+                "No saved model and no cloud credentials for %s: using the "
+                "default model mapping. Re-add the device with "
+                "Local (manual) and pick its model to get the right entities.",
+                self.device_id,
+            )
+            self.model_id = "default"
+            self.model_mapping = load_model_mapping("default")
+            self._build_dp_mapping()
+            return {}
 
         try:
             # _get_token() artık expiry'yi kendi içinde kontrol ediyor,
@@ -1884,15 +1974,23 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
                 status = await self.hass.async_add_executor_job(self._local_status)
               
                 if not status or 'dps' not in status:
-                    _LOGGER.warning("No 'dps' in status response - retrying once")
+                    # tinytuya reports a failure as a dict, not an exception,
+                    # e.g. {"Error": "...", "Err": "905"}; the code tells a
+                    # dropped connection (901/905) from a late (902) or
+                    # undecodable (904/914) reply, so it goes in the log.
+                    _LOGGER.warning(
+                        "No 'dps' in status response (%s) - retrying once",
+                        self._describe_local_failure(status),
+                    )
                     await asyncio.sleep(1.0)
                     status = await self.hass.async_add_executor_job(self._local_status)
                   
                     if not status or 'dps' not in status:
+                        reason = self._describe_local_failure(status)
                         self.is_online = False
-                        _LOGGER.info("Online status değişti: OFFLINE (local status başarısız)")
+                        _LOGGER.info("Online status değişti: OFFLINE (local status başarısız: %s)", reason)
                         self.async_update_listeners()
-                        raise UpdateFailed("No 'dps' in local status response after retry")
+                        raise UpdateFailed(f"No 'dps' in local status response after retry ({reason})")
               
                 self.online.note_local(time.time())
                 self.is_online = True

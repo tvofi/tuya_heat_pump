@@ -4,7 +4,8 @@ import logging
 from typing import Any
 
 from homeassistant.core import HomeAssistant
-from homeassistant.components.sensor import SensorEntity
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
+from homeassistant.const import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.restore_state import RestoreEntity
@@ -34,6 +35,9 @@ async def async_setup_entry(
     sensors = []
     pending = []
     
+    # Diagnostic: when we last got a real signal from the device
+    sensors.append(TuyaHeatpumpLastSeenSensor(coordinator))
+
     sensor_configs = coordinator.model_mapping.get("sensors", {})
     
     for sensor_code, sensor_config in sensor_configs.items():
@@ -124,6 +128,26 @@ class TuyaHeatpumpSensor(SensorEntity):
         # Real Tuya code to read from coordinator.data; normally the dict
         # key, but a model file may point several entities at one DP.
         self._lookup_code = config.get("code", sensor_code)
+        # Opt-in ("ignore_drops" in the model file) for counters whose
+        # device now and then reports a far too low value for one update.
+        self._last_good = None
+        self._low_streak = 0
+
+    def _filter_drops(self, value):
+        """Keep the last good value while a counter briefly drops far below it.
+
+        A value below half of the last good one is held back; if it stays
+        that low for 3 updates in a row it is accepted (a real reset)."""
+        if not self._config.get("ignore_drops") or not isinstance(value, (int, float)):
+            return value
+        last = self._last_good
+        if last is not None and last > 0 and value < last * 0.5:
+            self._low_streak += 1
+            if self._low_streak < 3:
+                return last
+        self._low_streak = 0
+        self._last_good = value
+        return value
 
     @property
     def device_info(self):
@@ -287,7 +311,7 @@ class TuyaHeatpumpSensor(SensorEntity):
         if value_map:
             return value_map.get(result, self._config.get('value_map_default', result))
         if isinstance(result, (int, float)):
-            return self._apply_offset(float(result))
+            return self._filter_drops(self._apply_offset(float(result)))
         if isinstance(result, str) and len(result) > 255:
             # HA rejects states longer than 255 chars (large raw blobs).
             return result[:252] + "..."
@@ -505,3 +529,44 @@ class TuyaEnergySensor(SensorEntity, RestoreEntity):
         if self.coordinator.model_id:
             attrs["tuya_model_id"] = self.coordinator.model_id
         return attrs
+
+
+class TuyaHeatpumpLastSeenSensor(SensorEntity):
+    """When did we last get a real signal from the device (cloud poll, MQTT
+    push or local answer)? Rounded to the minute so a 1 Hz MQTT stream does
+    not rewrite the state every second."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Last Seen"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = "mdi:eye-check-outline"
+
+    def __init__(self, coordinator: TuyaScaleDataUpdateCoordinator) -> None:
+        self.coordinator = coordinator
+        slug = coordinator.device_name.lower().replace(" ", "_").replace("-", "_")
+        self._attr_unique_id = f"{slug}_last_seen"
+        self._attr_device_info = coordinator.device_info
+
+    @property
+    def device_info(self):
+        return self.coordinator.device_info
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def native_value(self):
+        from datetime import datetime, timezone
+
+        last_seen = self.coordinator.online.last_seen
+        if last_seen is None:
+            return None
+        return datetime.fromtimestamp(int(last_seen // 60) * 60, timezone.utc)
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            self.coordinator.async_add_listener(self.async_write_ha_state)
+        )

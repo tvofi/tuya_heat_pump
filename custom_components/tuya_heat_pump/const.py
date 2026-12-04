@@ -169,6 +169,9 @@ MQTT_SAFETY_POLL_MINUTES = 360
 # Options: the device counts as OFFLINE after this many silent minutes
 # (0 = automatic, see online_tracker.py).
 CONF_OFFLINE_TIMEOUT = "offline_timeout_minutes"
+# Cloud device name copy: entity unique_ids derive from it, so local mode
+# (no cloud) must keep using the same name.
+CONF_CACHED_DEVICE_NAME = "cached_device_name"
 # Tuya message-quota protection: a device that streams a message about every
 # second is taken off MQTT (entry.data flag) unless the user allows it
 # (options flag).
