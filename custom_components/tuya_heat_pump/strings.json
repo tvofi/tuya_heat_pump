@@ -117,10 +117,12 @@
                 "data": {
                     "scan_interval": "Refresh Interval (minutes)",
                     "offline_timeout_minutes": "Mark device offline after (minutes, 0 = automatic)",
-                    "mqtt_allow_chatty": "Allow MQTT even for devices that send a message every second"
+                    "mqtt_allow_chatty": "Allow MQTT even for devices that send a message every second",
+                    "auto_discovery": "Auto-discover unmapped data points (expose every register the device reports)"
                 },
                 "data_description": {
-                    "mqtt_allow_chatty": "Off (recommended): devices that send a measurement about every second (such as heat pumps) are not kept on MQTT, because every message counts against the Tuya IoT Core message quota and a single device can use it up in a few days. They use regular polling instead. Turn on only if you know your quota allows it."
+                    "mqtt_allow_chatty": "Off (recommended): devices that send a measurement about every second (such as heat pumps) are not kept on MQTT, because every message counts against the Tuya IoT Core message quota and a single device can use it up in a few days. They use regular polling instead. Turn on only if you know your quota allows it.",
+                    "auto_discovery": "When on, every data point the device reports that the model file does not cover is exposed as an extra entity (sensor, switch, number or select, based on the Tuya schema). Discovered entities carry a 'discovered' attribute; writable ones are shown under Configuration. Turn off to keep only the curated model entities. Changing this reloads the integration."
                 }
             },
             "local_options": {
@@ -129,7 +131,11 @@
                 "data": {
                     "ip": "Device IP Address",
                     "local_key": "Local Key",
-                    "protocol": "Protocol Version"
+                    "protocol": "Protocol Version",
+                    "auto_discovery": "Auto-discover unmapped data points (expose every register the device reports)"
+                },
+                "data_description": {
+                    "auto_discovery": "When on, every data point the device reports that the model file does not cover is exposed as an extra entity (sensor, switch, number or select, based on the Tuya schema). Discovered entities carry a 'discovered' attribute; writable ones are shown under Configuration. Turn off to keep only the curated model entities. Changing this reloads the integration."
                 }
             },
             "climate_options": {

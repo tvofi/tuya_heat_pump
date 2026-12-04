@@ -30,6 +30,8 @@ from .const import (
     PROTOCOL_OPTIONS,
     CONF_USER_CODE,
     CONF_SHARING_TOKEN_INFO,
+    CONF_AUTO_DISCOVERY,
+    DEFAULT_AUTO_DISCOVERY,
     CONF_CLIMATE_ENABLED,
     CONF_CLIMATE_POWER_CODE,
     CONF_CLIMATE_CURRENT_TEMP_CODE,
@@ -720,6 +722,14 @@ class TuyaHeatpumpOptionsFlow(config_entries.OptionsFlow):
             "interval."
         )
 
+    def _current_auto_discovery(self) -> bool:
+        return bool(
+            self._config_entry.options.get(
+                CONF_AUTO_DISCOVERY,
+                self._config_entry.data.get(CONF_AUTO_DISCOVERY, DEFAULT_AUTO_DISCOVERY),
+            )
+        )
+
     async def async_step_cloud_options(self, user_input=None):
         """Manage cloud options."""
         if user_input is not None:
@@ -771,6 +781,10 @@ class TuyaHeatpumpOptionsFlow(config_entries.OptionsFlow):
                         if self._config_entry.data.get(CONF_USER_CODE)
                         else {}
                     ),
+                    vol.Optional(
+                        CONF_AUTO_DISCOVERY,
+                        default=self._current_auto_discovery(),
+                    ): selector.BooleanSelector(),
                 }
             ),
         )
@@ -809,7 +823,16 @@ class TuyaHeatpumpOptionsFlow(config_entries.OptionsFlow):
                     # Bu adım sadece bağlantı bilgilerini (entry.data)
                     # değiştiriyor — entry.options'a (climate ayarları
                     # dahil) hiç dokunmamalı, olduğu gibi korunmalı.
-                    return self.async_create_entry(title="", data=dict(self._config_entry.options))
+                    # Tek istisna: auto-discovery anahtarı.
+                    return self.async_create_entry(
+                        title="",
+                        data={
+                            **self._config_entry.options,
+                            CONF_AUTO_DISCOVERY: user_input.get(
+                                CONF_AUTO_DISCOVERY, self._current_auto_discovery()
+                            ),
+                        },
+                    )
             except Exception:
                 _LOGGER.exception("Local validation error in options")
                 errors["base"] = "cannot_connect"
@@ -834,6 +857,10 @@ class TuyaHeatpumpOptionsFlow(config_entries.OptionsFlow):
                             mode=selector.SelectSelectorMode.DROPDOWN
                         )
                     ),
+                    vol.Optional(
+                        CONF_AUTO_DISCOVERY,
+                        default=self._current_auto_discovery(),
+                    ): selector.BooleanSelector(),
                 }
             ),
             errors=errors,

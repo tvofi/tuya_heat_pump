@@ -17,6 +17,7 @@ from .coordinator import TuyaScaleDataUpdateCoordinator
 from .raw_codec import decode_raw_field as _decode_raw_field
 from .raw_codec import resolve_raw_source as _resolve_raw_source
 from .raw_codec import watch_pending_raw_entities
+from .entity_helpers import apply_common_entity_attrs, common_extra_attrs
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -106,6 +107,7 @@ class TuyaHeatpumpSensor(SensorEntity):
         self._attr_state_class = config.get('state_class')
         self._attr_has_entity_name = True
         self._attr_device_info = coordinator.device_info
+        apply_common_entity_attrs(self, config)
         # Opt-in ("ignore_drops" in the model file) for counters whose
         # device now and then reports a far too low value for one update.
         self._last_good = None
@@ -201,15 +203,25 @@ class TuyaHeatpumpSensor(SensorEntity):
             return None
 
         raw_value = self.coordinator.data[lookup_code]['value']
+        if raw_value is None:
+            return None
 
         conversion = Conversion(self._config.get('conversion', 'value'))
         try:
             result = conversion.convert(raw_value)
-            result = float(result) if isinstance(result, (int, float)) else result
-            return self._filter_drops(result)
         except Exception as err:
             _LOGGER.warning("Conversion failed for %s: %s", self._sensor_code, err)
             return raw_value
+        # Optional lookup table (enum -> label), same semantics as for
+        # raw-field sensors above.
+        value_map = self._config.get('value_map')
+        if value_map:
+            return value_map.get(result, self._config.get('value_map_default', result))
+        result = float(result) if isinstance(result, (int, float)) else result
+        if isinstance(result, str) and len(result) > 255:
+            # HA rejects states longer than 255 chars (large raw blobs).
+            return result[:252] + "..."
+        return self._filter_drops(result)
 
     def _calculate_power(self) -> float | None:
         """Güç hesaplama: P = V × I"""
@@ -265,6 +277,7 @@ class TuyaHeatpumpSensor(SensorEntity):
         if self.coordinator.model_id:
             attrs["tuya_model_id"] = self.coordinator.model_id
 
+        attrs.update(common_extra_attrs(self._config))
         return attrs
 
     @property

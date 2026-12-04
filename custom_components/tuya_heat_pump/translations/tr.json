@@ -114,19 +114,25 @@
                 "data": {
                     "scan_interval": "Yenileme Süresi (dakika)",
                     "offline_timeout_minutes": "Cihazı şu kadar dakika sessizlikten sonra çevrimdışı say (0 = otomatik)",
-                    "mqtt_allow_chatty": "Saniyede bir mesaj gönderen cihazlarda da MQTT'ye izin ver"
+                    "mqtt_allow_chatty": "Saniyede bir mesaj gönderen cihazlarda da MQTT'ye izin ver",
+                    "auto_discovery": "Eşlenmemiş veri noktalarını otomatik keşfet (cihazın bildirdiği her register'ı göster)"
                 },
                 "description": "Sensör değerlerinin Tuya Cloud API'sinden ne sıklıkla yenileneceğini ayarlayın.\n\n{mqtt_hint}\n\nDüşük değerler = daha hızlı güncelleme ama daha çok API çağrısı.",
                 "title": "Cloud Cihaz Ayarları",
                 "data_description": {
-                    "mqtt_allow_chatty": "Kapalı (önerilen): yaklaşık saniyede bir ölçüm gönderen cihazlar (ısı pompaları gibi) MQTT'de tutulmaz; çünkü her mesaj Tuya IoT Core mesaj kotasından düşer ve tek bir cihaz kotayı birkaç günde bitirebilir. Bunun yerine normal sorgulama kullanılır. Kotanızın yettiğini biliyorsanız açın."
+                    "mqtt_allow_chatty": "Kapalı (önerilen): yaklaşık saniyede bir ölçüm gönderen cihazlar (ısı pompaları gibi) MQTT'de tutulmaz; çünkü her mesaj Tuya IoT Core mesaj kotasından düşer ve tek bir cihaz kotayı birkaç günde bitirebilir. Bunun yerine normal sorgulama kullanılır. Kotanızın yettiğini biliyorsanız açın.",
+                    "auto_discovery": "Açıkken, cihazın bildirdiği ama model dosyasında olmayan her veri noktası ek bir varlık olarak (Tuya şemasına göre sensör, anahtar, sayı veya seçim) eklenir. Keşfedilen varlıklarda 'discovered' özniteliği bulunur; yazılabilir olanlar Yapılandırma altında görünür. Yalnızca model dosyasındaki varlıkları tutmak için kapatın. Değiştirmek entegrasyonu yeniden yükler."
                 }
             },
             "local_options": {
                 "data": {
                     "ip": "Cihaz IP Adresi",
                     "local_key": "Local Key",
-                    "protocol": "Protokol Versiyonu"
+                    "protocol": "Protokol Versiyonu",
+                    "auto_discovery": "Eşlenmemiş veri noktalarını otomatik keşfet (cihazın bildirdiği her register'ı göster)"
+                },
+                "data_description": {
+                    "auto_discovery": "Açıkken, cihazın bildirdiği ama model dosyasında olmayan her veri noktası ek bir varlık olarak (Tuya şemasına göre sensör, anahtar, sayı veya seçim) eklenir. Keşfedilen varlıklarda 'discovered' özniteliği bulunur; yazılabilir olanlar Yapılandırma altında görünür. Yalnızca model dosyasındaki varlıkları tutmak için kapatın. Değiştirmek entegrasyonu yeniden yükler."
                 },
                 "description": "Yerel cihaz bağlantı bilgilerini güncelleyin\n\nCihaz aynı yerel ağda olmalı",
                 "title": "Yerel Cihaz Ayarları"

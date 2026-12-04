@@ -13,6 +13,7 @@ from .const import DOMAIN
 from .conversion import Conversion
 from .coordinator import TuyaScaleDataUpdateCoordinator
 from .raw_codec import decode_raw_field, resolve_raw_source, watch_pending_raw_entities
+from .entity_helpers import apply_common_entity_attrs, common_extra_attrs
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -98,6 +99,7 @@ class TuyaHeatpumpNumber(NumberEntity):
         
         # Device info
         self._attr_device_info = coordinator.device_info
+        apply_common_entity_attrs(self, config)
 
     def _lookup_code(self) -> str:
         """The real Tuya DP code to use for coordinator.data lookups and
@@ -230,6 +232,8 @@ class TuyaHeatpumpNumber(NumberEntity):
 
         if self.coordinator.model_id:
             attrs["tuya_model_id"] = self.coordinator.model_id
+
+        attrs.update(common_extra_attrs(self._config))
 
         if self._config and isinstance(self._config, dict):
             if "values" in self._config:
