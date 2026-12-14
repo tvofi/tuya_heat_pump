@@ -4,7 +4,9 @@ import logging
 from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
-from homeassistant.core import HomeAssistant
+from homeassistant.const import STATE_OFF, STATE_ON
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.exceptions import HomeAssistantError
@@ -72,8 +74,15 @@ async def async_setup_entry(
     )
 
 
-class TuyaHeatpumpSwitch(SwitchEntity):
-    """Representation of a Tuya Heatpump Switch."""
+class TuyaHeatpumpSwitch(SwitchEntity, RestoreEntity):
+    """Representation of a Tuya Heatpump Switch.
+
+    Some settings are reported by the device only when they change (dp 110
+    night_mode on the Rotenso Windmi). After an HA restart such a DP is
+    missing from the poll data until it changes again, so the switch sat
+    at "unknown" until someone toggled it. The last known on/off state is
+    restored and shown until the device reports a real value.
+    """
 
     def __init__(
         self,
@@ -100,6 +109,8 @@ class TuyaHeatpumpSwitch(SwitchEntity):
 
         # Device info
         self._attr_device_info = coordinator.device_info
+        # Last known on/off: restored at start-up, then every real value seen.
+        self._last_known_on: bool | None = None
 
     @property
     def device_info(self):
@@ -143,8 +154,11 @@ class TuyaHeatpumpSwitch(SwitchEntity):
             return bool(raw_value)
 
         if not self.coordinator.data or self._lookup_code not in self.coordinator.data:
-            return None
-            
+            # Not reported (yet). A DP the device only reports on change
+            # keeps its setting across HA restarts, so the last known
+            # state is the best answer until the next report.
+            return self._last_known_on
+
         raw_value = self.coordinator.data[self._lookup_code]['value']
 
         conversion = Conversion(self._config.get('conversion', 'bool(value)'))
@@ -295,6 +309,28 @@ class TuyaHeatpumpSwitch(SwitchEntity):
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""
         await super().async_added_to_hass()
+        if "field_index" not in self._config:
+            last_state = await self.async_get_last_state()
+            if last_state is not None and last_state.state in (STATE_ON, STATE_OFF):
+                self._last_known_on = last_state.state == STATE_ON
         self.async_on_remove(
-            self.coordinator.async_add_listener(self.async_write_ha_state)
+            self.coordinator.async_add_listener(self._handle_coordinator_update)
         )
+        self._remember_reported_state()
+
+    def _remember_reported_state(self) -> None:
+        """Store the device's value whenever it is actually in the poll data."""
+        if (
+            "field_index" not in self._config
+            and self.coordinator.data
+            and self._lookup_code in self.coordinator.data
+        ):
+            value = self.is_on
+            if value is not None:
+                self._last_known_on = value
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Remember the reported value, then write the state."""
+        self._remember_reported_state()
+        self.async_write_ha_state()
