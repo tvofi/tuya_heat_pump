@@ -189,7 +189,7 @@ class TuyaHeatpumpClimate(ClimateEntity, RestoreEntity):
 
     _attr_has_entity_name = True
     _attr_name = None
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
 
     def __init__(
         self,
@@ -412,7 +412,7 @@ class TuyaHeatpumpClimate(ClimateEntity, RestoreEntity):
         await self.coordinator.async_request_refresh()
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         """Return the current temperature, from the mapped DP (if any)."""
         if not self._current_code:
             return None
@@ -421,7 +421,7 @@ class TuyaHeatpumpClimate(ClimateEntity, RestoreEntity):
         )
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """Return the target temperature."""
         if self._target_code:
             return self._read_float(
@@ -539,8 +539,8 @@ class TuyaHeatpumpClimate(ClimateEntity, RestoreEntity):
         if not self._is_virtual or self._hvac_mode == HVACMode.OFF:
             return
 
-        current = self.current_temperature
-        target = self.target_temperature
+        current = self.native_current_temperature
+        target = self.native_target_temperature
         if current is None or target is None:
             return
 

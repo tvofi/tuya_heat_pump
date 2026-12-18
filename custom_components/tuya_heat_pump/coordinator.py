@@ -1350,8 +1350,8 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
         try:
             from homeassistant.helpers import device_registry as dr
 
-            device = dr.async_get(self.hass).async_get_device(
-                identifiers={(DOMAIN, self.device_id)}
+            device = dr.async_get(self.hass).async_get_device_by_identifier(
+                (DOMAIN, self.device_id), self.config_entry.entry_id
             )
             if device is not None and device.name:
                 return device.name
