@@ -344,3 +344,47 @@ def test_reload_failure_restores_applied_config():
         await async_update_options(hass, _entry({"ip": "5.6.7.8"}, {}))
         assert coord.applied_config == config_fingerprint(start)
     asyncio.run(run())
+
+
+def test_sent_cache_warns_only_after_window(caplog):
+    """A device echo of the old value inside the sent-value window is
+    routine (no warning); a different value once the window is over is a
+    refused write and warns once."""
+    import logging, time as _t
+    log = "custom_components.tuya_heat_pump.coordinator"
+    c = mk({}); c._cache_timeout = 8.0
+    c._sent_value_cache = {"mode": ("DHW", _t.time())}
+    d = {"mode": {"value": "heat"}}
+    with caplog.at_level(logging.WARNING, logger=log):
+        c._apply_sent_cache(d)
+    assert d["mode"]["value"] == "DHW" and not caplog.records
+    c._sent_value_cache = {"mode": ("DHW", _t.time() - 9)}
+    with caplog.at_level(logging.WARNING, logger=log):
+        c._apply_sent_cache({"mode": {"value": "DHW"}})
+    assert not caplog.records and "mode" not in c._sent_value_cache
+    c._sent_value_cache = {"disinfection": (True, _t.time() - 9)}
+    d = {"disinfection": {"value": False}}
+    with caplog.at_level(logging.WARNING, logger=log):
+        c._apply_sent_cache(d)
+    assert d["disinfection"]["value"] is False
+    assert len(caplog.records) == 1
+    assert "did not take disinfection" in caplog.records[0].getMessage()
+
+def test_write_without_reply_is_not_a_failure(caplog):
+    """tinytuya's None (the listener took the reply) is not a failed
+    write; its error dict is."""
+    import logging
+    log = "custom_components.tuya_heat_pump.coordinator"
+    async def run(result):
+        c, _sent = _local_coord({})
+        c.hass.loop = asyncio.get_running_loop()
+        c._local_set_value = lambda dp, v: result
+        assert await c.send_command("plain", 39.0)
+        for _ in range(5):
+            await asyncio.sleep(0.01)
+    with caplog.at_level(logging.WARNING, logger=log):
+        asyncio.run(run(None))
+    assert not caplog.records
+    with caplog.at_level(logging.WARNING, logger=log):
+        asyncio.run(run({"Error": "Network Error: Unable to Connect", "Err": "901"}))
+    assert any("başarısız" in r.getMessage() for r in caplog.records)
