@@ -1180,11 +1180,20 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
         for code, (sent_value, sent_time) in list(self._sent_value_cache.items()):
             if current_time - sent_time > self._cache_timeout:
                 del self._sent_value_cache[code]
+                # The window is over: this report is the device's own word.
+                # Only now is a different value a real refusal. Inside the
+                # window it is just the echo of the state before the write
+                # (or of an older write), which the device sends routinely.
+                if code in new_data and new_data[code]['value'] != sent_value:
+                    _LOGGER.warning(
+                        "Device did not take %s = %s: it still reports %s %.0f s after the write",
+                        code, sent_value, new_data[code]['value'], current_time - sent_time,
+                    )
                 continue
-           
+
             if code in new_data and new_data[code]['value'] != sent_value:
-                _LOGGER.warning("Device returned old value (%s = %s), correcting from cache → %s",
-                                code, new_data[code]['value'], sent_value)
+                _LOGGER.debug("Device echoed the old value (%s = %s), showing the sent %s until it reports",
+                              code, new_data[code]['value'], sent_value)
                 new_data[code]['value'] = sent_value
                 new_data[code]['timestamp'] = int(time.time() * 1000)
 
@@ -1785,10 +1794,22 @@ class TuyaScaleDataUpdateCoordinator(DataUpdateCoordinator):
                         result = await self.hass.async_add_executor_job(
                             self._local_set_value, dp_id, value
                         )
-                        if result:
+                        if isinstance(result, dict) and "Error" in result:
+                            # tinytuya reports socket/protocol failures as an
+                            # error dict, not an exception
+                            _LOGGER.warning("❌ Debounce sonrası başarısız: dp %s (%s) = %s: %s",
+                                            dp_id, code, value, result.get("Error"))
+                        elif result:
                             _LOGGER.info("✅ Debounce sonrası başarılı: dp %s (%s) = %s", dp_id, code, value)
                         else:
-                            _LOGGER.warning("❌ Debounce sonrası başarısız: dp %s", dp_id)
+                            # tinytuya returns None when the reply did not reach
+                            # set_value: on the persistent socket the listener
+                            # often reads the device's status frame first. The
+                            # write itself was sent; _apply_sent_cache warns if
+                            # the device still reports another value once the
+                            # sent-value window is over.
+                            _LOGGER.debug("Write sent without a reply to set_value: dp %s (%s) = %s; "
+                                          "the device's next report confirms it", dp_id, code, value)
                     except Exception as err:
                         _LOGGER.error("Debounce gönderme hatası %s = %s: %s", code, value, err)
                     finally:
