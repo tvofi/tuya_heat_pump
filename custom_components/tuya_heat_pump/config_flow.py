@@ -645,8 +645,8 @@ class TuyaHeatpumpOptionsFlow(config_entries.OptionsFlow):
                 # Entity unique_ids come from the device name; without the
                 # cloud we must keep the exact name it has now.
                 if not new_data.get(CONF_CACHED_DEVICE_NAME):
-                    device = dr.async_get(self.hass).async_get_device(
-                        identifiers={(DOMAIN, device_id)}
+                    device = dr.async_get(self.hass).async_get_device_by_identifier(
+                        (DOMAIN, device_id), entry.entry_id
                     )
                     if device is not None and device.name:
                         new_data[CONF_CACHED_DEVICE_NAME] = device.name
